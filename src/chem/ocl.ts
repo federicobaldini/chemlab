@@ -30,20 +30,23 @@ export function loadOCL(): Promise<typeof OCL> {
   return ready;
 }
 
+/**
+ * Atom position in Molfile/model coordinates. OpenChemLib stores Y and Z negated with
+ * respect to Molfiles (it flips them when reading and writing), so every coordinate
+ * that crosses the boundary goes through this function.
+ */
+function position(mol: Molecule, i: number): [number, number, number] {
+  return [mol.getAtomX(i), -mol.getAtomY(i), -mol.getAtomZ(i)];
+}
+
 function oclToModel(mol: Molecule): MoleculeModel {
   const m = emptyModel();
   const ids: number[] = [];
   for (let i = 0; i < mol.getAllAtoms(); i++) {
     const id = m.nextId++;
     ids.push(id);
-    m.atoms.push({
-      id,
-      symbol: mol.getAtomLabel(i),
-      x: mol.getAtomX(i),
-      y: mol.getAtomY(i),
-      z: mol.getAtomZ(i),
-      charge: mol.getAtomCharge(i),
-    });
+    const [x, y, z] = position(mol, i);
+    m.atoms.push({ id, symbol: mol.getAtomLabel(i), x, y, z, charge: mol.getAtomCharge(i) });
   }
   for (let b = 0; b < mol.getAllBonds(); b++) {
     const order = Math.min(3, Math.max(1, mol.getBondOrder(b))) as BondOrder;
@@ -128,7 +131,7 @@ export async function optimizeMMFF(m: MoleculeModel, maxIts = 4000): Promise<MMF
   const energyAfter = ff.getTotalEnergy();
   const coords = new Map<number, [number, number, number]>();
   map.forEach((atomId, oclIndex) => {
-    coords.set(atomId, [mol.getAtomX(oclIndex), mol.getAtomY(oclIndex), mol.getAtomZ(oclIndex)]);
+    coords.set(atomId, position(mol, oclIndex));
   });
   return { coords, energyBefore, energyAfter };
 }
@@ -139,7 +142,7 @@ function matchByPosition(m: MoleculeModel, mol: Molecule): number[] {
   const used = new Set<number>();
   const map: number[] = [];
   for (let i = 0; i < n; i++) {
-    const x = mol.getAtomX(i), y = mol.getAtomY(i), z = mol.getAtomZ(i);
+    const [x, y, z] = position(mol, i);
     let best = -1, bestD = Infinity;
     for (let j = 0; j < m.atoms.length; j++) {
       if (used.has(j)) continue;

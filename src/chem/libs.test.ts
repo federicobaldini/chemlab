@@ -56,6 +56,14 @@ describe('OpenChemLib', () => {
     expect(r.valid).toBe(true);
     expect(r.implicitH.size).toBe(0);
     expect(r.smiles).toBe('CC(=O)Oc1ccccc1C(=O)O');
+    // The optimized coordinates must land on the right atoms: every bond stays realistic
+    const byId = new Map(m.atoms.map((a) => [a.id, a]));
+    for (const b of m.bonds) {
+      const A = byId.get(b.a)!, B = byId.get(b.b)!;
+      const d = Math.hypot(A.x - B.x, A.y - B.y, A.z - B.z);
+      expect(d).toBeGreaterThan(0.95);
+      expect(d).toBeLessThan(1.6);
+    }
   });
 
   it('rejects MMFF94 for unparameterized elements', async () => {
