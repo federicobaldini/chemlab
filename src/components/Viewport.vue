@@ -88,6 +88,8 @@ function pushState() {
     hoverAtom: sb.hover.atom,
     hoverBond: sb.hover.bond,
     atomFlags: sb.atomFlags.value,
+    aromaticBonds: sb.analysis.value?.aromaticBonds ?? new Set(),
+    aromaticRings: sb.analysis.value?.aromaticRings ?? [],
   });
 }
 
@@ -122,7 +124,7 @@ watch(sb.model, (m) => {
 watch(sb.topologyVersion, pushState);
 watch(sb.geometryVersion, () => viewer?.updatePositions());
 watch(
-  () => [sb.ui.style, sb.atomFlags.value, sb.selection.atoms.size, sb.selection.bonds.size, sb.selection.bondStart],
+  () => [sb.ui.style, sb.analysis.value, sb.atomFlags.value, sb.selection.atoms.size, sb.selection.bonds.size, sb.selection.bondStart],
   pushState,
 );
 watch(

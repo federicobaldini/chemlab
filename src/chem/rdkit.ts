@@ -37,6 +37,8 @@ export interface Analysis {
   implicitH: Map<number, number>;
   /** Ids of aromatic bonds (RDKit aromaticity perception). */
   aromaticBonds: Set<number>;
+  /** Aromatic rings as lists of atom ids (rings whose atoms are all aromatic). */
+  aromaticRings: number[][];
   issues: AtomIssue[];
   /** Global errors (e.g. kekulization failed). */
   errors: string[];
@@ -58,6 +60,7 @@ export async function analyze(m: MoleculeModel): Promise<Analysis> {
     valid: false,
     implicitH: new Map(),
     aromaticBonds: new Set(),
+    aromaticRings: [],
     issues: [],
     errors: [],
     smiles: null,
@@ -114,6 +117,10 @@ export async function analyze(m: MoleculeModel): Promise<Analysis> {
     for (const bi of (ext?.aromaticBonds ?? []) as number[]) {
       const id = m.bonds[bi]?.id;
       if (id != null) result.aromaticBonds.add(id);
+    }
+    const aromaticAtoms = new Set<number>((ext?.aromaticAtoms ?? []) as number[]);
+    for (const ring of (ext?.atomRings ?? []) as number[][]) {
+      if (ring.every((i) => aromaticAtoms.has(i))) result.aromaticRings.push(ring.map((i) => m.atoms[i].id));
     }
     atoms.forEach((a, i) => {
       const id = m.atoms[i]?.id;

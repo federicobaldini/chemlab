@@ -150,3 +150,15 @@ describe('aromaticity', async () => {
     }
   });
 });
+
+describe('aromatic rings', () => {
+  it('reports the aromatic rings of naphthalene as atom-id lists', async () => {
+    const m = await modelFromSmiles('c1ccc2ccccc2c1');
+    const r = await analyze(m);
+    expect(r.aromaticRings.length).toBe(2);
+    expect(r.aromaticRings.every((ring) => ring.length === 6)).toBe(true);
+    const ids = new Set(m.atoms.map((a) => a.id));
+    expect(r.aromaticRings.flat().every((id) => ids.has(id))).toBe(true);
+    expect(r.aromaticBonds.size).toBe(11);
+  });
+});

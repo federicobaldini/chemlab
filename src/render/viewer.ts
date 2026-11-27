@@ -35,10 +35,18 @@ export interface RenderState {
   hoverBond: number | null;
   /** Atoms with an error (3) or a warning (4). */
   atomFlags: Map<number, 3 | 4>;
+  /** Aromatic bond ids, drawn as a solid line plus a dashed inner line. */
+  aromaticBonds: Set<number>;
+  /** Aromatic rings (atom ids), used to put the dashed line inside the ring. */
+  aromaticRings: number[][];
 }
 
 const BOND_RADIUS: Record<DisplayStyle, number> = { ballstick: 0.11, stick: 0.17, spacefill: 0 };
 const MULTI_OFFSET = 0.17;
+/** Length of one dash plus its gap (Å) for aromatic bonds. */
+const DASH_PERIOD = 0.26;
+/** Fraction of the bond length covered by the dashed line (trimmed at both ends). */
+const DASH_SPAN = [0.18, 0.82] as const;
 
 export class Viewer {
   readonly renderer: THREE.WebGLRenderer;
@@ -59,6 +67,8 @@ export class Viewer {
     hoverAtom: null,
     hoverBond: null,
     atomFlags: new Map(),
+    aromaticBonds: new Set(),
+    aromaticRings: [],
   };
   /** Bond segments for picking: [bondId, ax, ay, az, bx, by, bz, radius]. */
   private bondSegments: number[][] = [];
@@ -199,8 +209,34 @@ export class Viewer {
       (adj.get(b.a) ?? adj.set(b.a, []).get(b.a)!).push(b.b);
       (adj.get(b.b) ?? adj.set(b.b, []).get(b.b)!).push(b.a);
     }
-    const needed = m.bonds.reduce((n, b) => n + 2 * (s.style === 'stick' ? 1 : b.order), 0);
+    const aromatic = (id: number) => s.style !== 'stick' && s.aromaticBonds.has(id);
+    const dashCount = (len: number) => Math.max(2, Math.round((len * (DASH_SPAN[1] - DASH_SPAN[0])) / DASH_PERIOD));
+    let needed = 0;
+    for (const b of m.bonds) {
+      if (aromatic(b.id)) {
+        const A = byId.get(b.a), B = byId.get(b.b);
+        needed += 2 + (A && B ? dashCount(Math.hypot(A.x - B.x, A.y - B.y, A.z - B.z)) : 0);
+      } else needed += 2 * (s.style === 'stick' ? 1 : b.order);
+    }
     this.ensureBondCapacity(needed);
+    // Centroid of the aromatic ring that contains each aromatic bond
+    const ringCenter = new Map<number, THREE.Vector3>();
+    if (s.style !== 'stick') {
+      const centers = s.aromaticRings.map((ring) => {
+        const c = new THREE.Vector3();
+        for (const id of ring) {
+          const a = byId.get(id);
+          if (a) c.add(new THREE.Vector3(a.x, a.y, a.z));
+        }
+        return c.divideScalar(ring.length || 1);
+      });
+      const ringSets = s.aromaticRings.map((r) => new Set(r));
+      for (const b of m.bonds) {
+        if (!aromatic(b.id)) continue;
+        const r = ringSets.findIndex((set) => set.has(b.a) && set.has(b.b));
+        if (r >= 0) ringCenter.set(b.id, centers[r]);
+      }
+    }
     const mat = new THREE.Matrix4();
     const quat = new THREE.Quaternion();
     const up = new THREE.Vector3(0, 1, 0);
@@ -218,10 +254,14 @@ export class Viewer {
       const len = dir.length();
       if (len < 1e-4) continue;
       dir.divideScalar(len);
-      // Side direction for multiple bonds: in the plane of a neighboring atom.
+      // Side direction for multiple bonds: towards the ring center for aromatic bonds,
+      // otherwise in the plane of a neighboring atom.
       side.set(0, 0, 0);
+      const center = ringCenter.get(b.id);
       const ref = (adj.get(b.a) ?? []).find((n) => n !== b.b) ?? (adj.get(b.b) ?? []).find((n) => n !== b.a);
-      if (ref != null) {
+      if (center) {
+        side.set(center.x - (A.x + B.x) / 2, center.y - (A.y + B.y) / 2, center.z - (A.z + B.z) / 2);
+      } else if (ref != null) {
         const R = byId.get(ref)!;
         side.set(R.x - A.x, R.y - A.y, R.z - A.z);
       }
@@ -231,24 +271,44 @@ export class Viewer {
         if (side.lengthSq() < 1e-6) side.set(1, 0, 0).cross(dir);
       }
       side.normalize();
-      const order = s.style === 'stick' ? 1 : b.order;
+      const isAromatic = aromatic(b.id);
+      const order = s.style === 'stick' ? 1 : isAromatic ? 2 : b.order;
       const radius = order === 1 ? br : br * 0.62;
-      const offsets = order === 1 ? [0] : order === 2 ? [-0.5, 0.5] : [-1, 0, 1];
+      const offsets = isAromatic ? [0] : order === 1 ? [0] : order === 2 ? [-0.5, 0.5] : [-1, 0, 1];
       const selected = s.selectedBonds.has(b.id);
       const hovered = s.hoverBond === b.id;
+      const tinted = (sym: string) => {
+        color.set(element(sym).color);
+        if (selected) color.lerp(tint, 0.6);
+        else if (hovered) color.lerp(hoverTint, 0.45);
+        return color;
+      };
+      if (isAromatic) {
+        // Dashed inner line, split into short cylinders colored by the closer atom
+        const off = side.clone().multiplyScalar(MULTI_OFFSET * 1.5);
+        const n = dashCount(len);
+        const step = (DASH_SPAN[1] - DASH_SPAN[0]) / n;
+        for (let d = 0; d < n; d++) {
+          const t = DASH_SPAN[0] + step * (d + 0.5);
+          mid.copy(pa).addScaledVector(dir, len * t).add(off);
+          quat.setFromUnitVectors(up, dir);
+          scl.set(radius * 0.8, len * step * 0.55, radius * 0.8);
+          mat.compose(mid, quat, scl);
+          this.bondMesh.setMatrixAt(k, mat);
+          this.bondMesh.setColorAt(k, tinted(t < 0.5 ? A.symbol : B.symbol));
+          k++;
+        }
+      }
       for (const o of offsets) {
         const off = side.clone().multiplyScalar(o * MULTI_OFFSET * (order === 3 ? 1.15 : 1.3));
         // two halves, each colored like its own atom
         for (const [sym, t] of [[A.symbol, 0.25], [B.symbol, 0.75]] as const) {
           mid.copy(pa).addScaledVector(dir, len * t).add(off);
           quat.setFromUnitVectors(up, dir);
-          scl.set(radius, len * 0.5, radius);
+          scl.set(isAromatic ? br * 0.85 : radius, len * 0.5, isAromatic ? br * 0.85 : radius);
           mat.compose(mid, quat, scl);
           this.bondMesh.setMatrixAt(k, mat);
-          color.set(element(sym).color);
-          if (selected) color.lerp(tint, 0.6);
-          else if (hovered) color.lerp(hoverTint, 0.45);
-          this.bondMesh.setColorAt(k, color);
+          this.bondMesh.setColorAt(k, tinted(sym));
           k++;
         }
       }
