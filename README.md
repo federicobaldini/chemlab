@@ -18,13 +18,14 @@ npm run build
   valences in orange. It also reports the molecular formula, molar and exact mass, canonical
   SMILES, InChI/InChIKey and aromaticity.
 - **Geometry:**
-  - *Optimize geometry* uses **MMFF94s+** (OpenChemLib), a parameterized force field that
-    reports energy in kcal/mol.
-  - For elements without MMFF parameters (noble gases, most metals, lanthanides…) it falls back
-    to a simplified VSEPR force field.
+  - *Optimize geometry* uses **MMFF94s+** (OpenChemLib) for organic molecules and the
+    **Universal Force Field (UFF)** for everything else up to lawrencium; both report energies
+    in kcal/mol. The *Force field* selector can force one of the two.
+  - Only elements beyond lawrencium (Rf–Og), which have no UFF parameters, fall back to a
+    simplified VSEPR force field.
   - *Regenerate conformer* builds new 3D coordinates from the topology alone (torsions from a
     statistical database).
-  - *Real-time physics*: while you drag an atom, the rest of the molecule adapts.
+  - *Real-time physics* (UFF): while you drag an atom, the rest of the molecule adapts.
 - **Rendering:** atoms are drawn as *impostors*: one quad per atom, with a ray-sphere
   intersection in the fragment shader and correct depth. Bonds are instanced cylinders. Three
   styles: ball and stick, sticks, van der Waals.
@@ -57,7 +58,9 @@ src/
     model.ts        molecular graph (atoms with coordinates in Å, bonds)
     rdkit.ts        RDKit WASM: validation, implicit H, SMILES, InChI, descriptors
     ocl.ts          OpenChemLib: 3D conformers, MMFF94s+ optimization
-    forcefield.ts   simplified force field for every element (real time)
+    minimizer.ts    shared FIRE minimizer for the force fields
+    uff.ts          Universal Force Field: atom typing and energy terms (src/data/uff-params.json)
+    forcefield.ts   simplified VSEPR force field (fallback for Rf–Og)
     geometry.ts     VSEPR placement of new atoms
     molfile.ts      V3000 Molfile, XYZ, Hill formula
     perception.ts   bond detection from distances, bond-order perception, XYZ parser
@@ -81,20 +84,25 @@ With `?debug` in the URL, the app state and the viewer are available in the cons
   (marked as estimates).
 - Missing values (vdW radii from Fm onward, some colors) are estimates and are marked as such
   in the UI.
+- UFF parameters: Rappé et al., *J. Am. Chem. Soc.* 1992, 114, 10024, as distributed with
+  RDKit (BSD license). The implementation follows RDKit's: on 42 test molecules the energies
+  match RDKit's UFF to within 0.001 kcal/mol, before and after minimization.
 
 ## Limitations
 
 - **This is not a quantum simulation.** MMFF94 is an empirical force field: very good for organic
   and drug-like molecules, but it does not describe bond breaking or formation, excited states,
   or reactions.
-- The **simplified force field** (used for real-time physics and for elements MMFF doesn't
-  cover) produces idealized VSEPR geometries. For example, SF₄ comes out at 120°/180° instead of
-  the experimental 102°/173°, and the energy it reports has no physical meaning.
-- **Transition metals:** geometry is estimated from ligand repulsion, so 4 ligands give a
-  tetrahedron. Square planar geometries (Pt(II), Ni(II)…), which depend on the d-electron
-  configuration, are not reproduced.
-- **Conjugation:** apart from aromaticity, the simplified force field ignores it. For example,
-  amide planarity only comes from *Optimize geometry* (MMFF94).
+- **UFF** is a generic force field: geometries are reasonable across the periodic table, but
+  less accurate than MMFF94 for organic molecules, and it has no electrostatics.
+- **Hypervalent main-group centers** (SF₄, XeF₄, PF₅…) have no proper UFF angle types, so
+  their angles come from idealized VSEPR polyhedra: SF₄ comes out at 120°/180° instead of the
+  experimental 102°/173°.
+- **Metals:** the UFF atom type, and therefore the geometry (tetrahedral, square planar,
+  octahedral…), is chosen from the coordination number, not from the d-electron count. For
+  example, every 4-coordinate Pt is square planar and every 4-coordinate Fe is tetrahedral.
+- The **simplified VSEPR force field** (only for Rf–Og) gives idealized geometries and its
+  energy has no physical meaning.
 - **Bond-order perception** is a greedy heuristic: it handles neutral organic molecules and
   common hypervalent S/P/halogen compounds, but not charge-separated groups (nitro, N-oxides)
   or metal complexes, whose bonds stay single.

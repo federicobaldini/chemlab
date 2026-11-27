@@ -14,6 +14,8 @@ import {
   type MoleculeModel,
 } from '../chem/model';
 import { ForceField } from '../chem/forcefield';
+import type { Minimizer } from '../chem/minimizer';
+import { canUseUFF, UFF } from '../chem/uff';
 import { freeDirections, idealBondLength, placeNewAtom } from '../chem/geometry';
 import { analyze, smilesProblem, type Analysis } from '../chem/rdkit';
 import { canUseMMFF, modelFromMolfile, modelFromSmiles, optimizeMMFF, regenerate3D } from '../chem/ocl';
@@ -22,6 +24,9 @@ import { toMolfileV3000, toXYZ } from '../chem/molfile';
 import type { DisplayStyle } from '../render/viewer';
 
 export type Tool = 'move' | 'add' | 'bond' | 'erase';
+
+/** Force field for "Optimize geometry": 'auto' tries MMFF94s+, then UFF. */
+export type Optimizer = 'auto' | 'mmff' | 'uff';
 
 export interface Toast {
   id: number;
@@ -43,6 +48,7 @@ function createSandbox() {
     bondOrder: 1 as BondOrder,
     style: 'ballstick' as DisplayStyle,
     livePhysics: true,
+    optimizer: 'auto' as Optimizer,
     showGrid: true,
     busy: '' as string,
   });
@@ -158,14 +164,27 @@ function createSandbox() {
   }
 
   // ------------------------------------------------------------ live physics
-  let ff: ForceField | null = null;
+  /** Live-physics engine: UFF when it covers every element, else the VSEPR model. */
+  let ff: Minimizer | null = null;
   /** Relaxation frames left after an edit. */
   let settleFrames = 0;
   let dragAtom: number | null = null;
   let animation: { from: Map<number, [number, number, number]>; to: Map<number, [number, number, number]>; t: number; dur: number } | null = null;
 
-  function getFF(): ForceField {
-    if (!ff) ff = new ForceField(model.value, { aromaticBonds: analysis.value?.aromaticBonds });
+  function buildForceField(): { engine: Minimizer; name: 'UFF' | 'VSEPR' } {
+    const aromaticBonds = analysis.value?.aromaticBonds;
+    if (canUseUFF(model.value).ok) {
+      try {
+        return { engine: new UFF(model.value, { aromaticBonds }), name: 'UFF' };
+      } catch (e) {
+        console.warn('UFF setup failed, using the VSEPR force field', e);
+      }
+    }
+    return { engine: new ForceField(model.value, { aromaticBonds }), name: 'VSEPR' };
+  }
+
+  function getFF(): Minimizer {
+    if (!ff) ff = buildForceField().engine;
     return ff;
   }
 
@@ -411,7 +430,7 @@ function createSandbox() {
       const r = analysis.value;
       if (r && !r.valid) throw new Error('The structure has valence errors: cannot optimize');
       const check = canUseMMFF(model.value);
-      if (check.ok) {
+      if (ui.optimizer !== 'uff' && check.ok) {
         try {
           const res = await optimizeMMFF(model.value);
           animateTo(res.coords);
@@ -419,18 +438,25 @@ function createSandbox() {
           toast(`MMFF94s+: energy ${res.energyBefore.toFixed(1)} → ${res.energyAfter.toFixed(1)} kcal/mol`, 'success', 5000);
           return;
         } catch (e) {
-          toast(`${(e as Error).message}. Falling back to the VSEPR force field.`, 'warning', 6000);
+          toast(`${(e as Error).message}. Falling back to UFF.`, 'warning', 6000);
         }
-      } else {
-        toast(`${check.reason}: using the simplified VSEPR force field`, 'warning', 6000);
+      } else if (ui.optimizer === 'mmff' && !check.ok) {
+        toast(`${check.reason}: falling back to UFF`, 'warning', 6000);
       }
-      const f = new ForceField(model.value, { aromaticBonds: analysis.value?.aromaticBonds });
-      f.relaxFully();
-      const coords = new Map<number, [number, number, number]>();
-      f.ids.forEach((id, i) => coords.set(id, [f.pos[3 * i], f.pos[3 * i + 1], f.pos[3 * i + 2]]));
-      animateTo(coords);
+      const { engine, name } = buildForceField();
+      const before = engine.computeEnergy(false);
+      engine.relaxFully();
+      animateTo(engine.coordinates());
       ff = null;
-      energy.value = { method: 'VSEPR (simplified)', value: null, note: 'Not a physical energy: geometry only' };
+      if (name === 'UFF') {
+        const after = engine.computeEnergy(false);
+        energy.value = { method: 'UFF', value: after };
+        toast(`UFF: energy ${before.toFixed(1)} → ${after.toFixed(1)} kcal/mol`, 'success', 5000);
+      } else {
+        const uff = canUseUFF(model.value);
+        toast(`${uff.ok ? 'UFF setup failed' : uff.reason}: using the simplified VSEPR force field`, 'warning', 6000);
+        energy.value = { method: 'VSEPR (simplified)', value: null, note: 'Not a physical energy: geometry only' };
+      }
     });
   }
 

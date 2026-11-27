@@ -2,6 +2,7 @@
 import { computed } from 'vue';
 import { useSandbox } from '../store/sandbox';
 import { element, FAMILY_LABELS, MMFF_ELEMENTS } from '../chem/elements';
+import { uffSupports } from '../chem/uff';
 import { atomById, neighbors } from '../chem/model';
 import { idealBondLength, lonePairCount } from '../chem/geometry';
 import type { BondOrder } from '../chem/model';
@@ -197,7 +198,7 @@ const fmt = (v: number | null | undefined, d = 3) => (v == null ? '—' : v.toFi
         <dt>State (STP)</dt>
         <dd>{{ currentEl.state ? currentEl.state.toLowerCase() : 'n/a' }}</dd>
         <dt>Force field</dt>
-        <dd>{{ MMFF_ELEMENTS.has(currentEl.symbol) ? 'MMFF94' : 'VSEPR (simplified)' }}</dd>
+        <dd>{{ MMFF_ELEMENTS.has(currentEl.symbol) ? 'MMFF94, UFF' : uffSupports(currentEl.symbol) ? 'UFF' : 'VSEPR (simplified)' }}</dd>
       </dl>
     </section>
   </aside>

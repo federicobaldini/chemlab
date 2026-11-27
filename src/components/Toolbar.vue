@@ -102,7 +102,15 @@ function loadExample(ev: Event) {
 
     <section>
       <h3>Chemistry</h3>
-      <button class="action primary" :disabled="!!sb.ui.busy" title="MMFF94s+ (or the VSEPR force field for unsupported elements)" @click="sb.optimize()">
+      <div class="row">
+        <label>Force field</label>
+        <select v-model="sb.ui.optimizer" class="ff-select" title="Used by Optimize geometry. Real-time physics always uses UFF.">
+          <option value="auto">Auto</option>
+          <option value="mmff">MMFF94s+</option>
+          <option value="uff">UFF</option>
+        </select>
+      </div>
+      <button class="action primary" :disabled="!!sb.ui.busy" title="Auto: MMFF94s+ for organic molecules, UFF for everything else up to Lr" @click="sb.optimize()">
         Optimize geometry
       </button>
       <button class="action" :disabled="!!sb.ui.busy" title="Fill open valences with hydrogens (H)" @click="sb.addHydrogensAction()">Add hydrogens</button>
@@ -262,6 +270,10 @@ h3 {
   gap: 6px;
   font-size: 12px;
   cursor: pointer;
+}
+.ff-select {
+  padding: 2px 6px;
+  font-size: 12px;
 }
 .smiles {
   display: flex;

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import { ELEMENTS, FAMILY_LABELS, MMFF_ELEMENTS, type ElementData } from '../chem/elements';
+import { uffSupports } from '../chem/uff';
 import { useSandbox } from '../store/sandbox';
 
 const sb = useSandbox();
@@ -37,7 +38,11 @@ function title(e: ElementData) {
     `Covalent radius: ${e.covalentRadius} Å${e.estimated.includes('covalentRadius') ? ' (estimate)' : ''}`,
     `Van der Waals radius: ${e.vdwRadius} Å${e.estimated.includes('vdwRadius') ? ' (estimate)' : ''}`,
     `Configuration: ${e.config}`,
-    MMFF_ELEMENTS.has(e.symbol) ? 'Supported by MMFF94' : 'Not supported by MMFF94 (VSEPR force field)',
+    MMFF_ELEMENTS.has(e.symbol)
+      ? 'Force field: MMFF94 and UFF'
+      : uffSupports(e.symbol)
+        ? 'Force field: UFF'
+        : 'Force field: simplified VSEPR model (no UFF parameters)',
   ];
   return lines.join('\n');
 }
