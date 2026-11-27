@@ -16,7 +16,8 @@ import {
 import { ForceField } from '../chem/forcefield';
 import { freeDirections, idealBondLength, placeNewAtom } from '../chem/geometry';
 import { analyze, smilesProblem, type Analysis } from '../chem/rdkit';
-import { canUseMMFF, modelFromSmiles, optimizeMMFF, regenerate3D } from '../chem/ocl';
+import { canUseMMFF, modelFromMolfile, modelFromSmiles, optimizeMMFF, regenerate3D } from '../chem/ocl';
+import { assignBondOrders, detectBonds, parseXYZ, perceiveBonds } from '../chem/perception';
 import { toMolfileV3000, toXYZ } from '../chem/molfile';
 import type { DisplayStyle } from '../render/viewer';
 
@@ -460,6 +461,50 @@ function createSandbox() {
     );
   }
 
+  /**
+   * Bonds every pair of atoms within bonding distance. Bond orders are perceived too,
+   * but only when the structure has explicit hydrogens: otherwise open valences are
+   * missing H atoms, not multiple bonds.
+   */
+  function detectBondsAction() {
+    const m = model.value;
+    if (m.atoms.length < 2) return;
+    snapshot();
+    const added = detectBonds(m);
+    const promoted = m.atoms.some((a) => a.symbol === 'H') ? assignBondOrders(m, new Set(added.map((b) => b.id))) : 0;
+    if (!added.length) {
+      undoStack.pop();
+      canUndo.value = undoStack.length > 0;
+      toast('No new bonds within bonding distance', 'info');
+      return;
+    }
+    topologyChanged();
+    settle();
+    toast(`Added ${added.length} bond${added.length === 1 ? '' : 's'}${promoted ? `, ${promoted} set to double/triple` : ''}`, 'success');
+  }
+
+  /** Imports an .xyz (bonds perceived from distances) or .mol/.sdf file. */
+  async function importFile(file: File) {
+    await withBusy(`Reading ${file.name}…`, async () => {
+      const text = await file.text();
+      const ext = file.name.split('.').pop()?.toLowerCase();
+      let m: MoleculeModel;
+      if (ext === 'xyz') {
+        m = emptyModel();
+        for (const a of parseXYZ(text)) addAtom(m, a.symbol, a);
+        const res = perceiveBonds(m);
+        replaceModel(m);
+        toast(`Loaded ${file.name}: ${m.atoms.length} atoms, ${res.added} bonds perceived from distances`, 'success', 5000);
+      } else if (ext === 'mol' || ext === 'sdf' || ext === 'mdl') {
+        m = await modelFromMolfile(text);
+        replaceModel(m);
+        toast(`Loaded ${file.name}: ${m.atoms.length} atoms`, 'success');
+      } else {
+        throw new Error(`Unsupported file type: .${ext} (use .xyz, .mol or .sdf)`);
+      }
+    });
+  }
+
   function exportFile(kind: 'mol' | 'xyz') {
     const m = model.value;
     if (!m.atoms.length) return;
@@ -531,6 +576,8 @@ function createSandbox() {
     optimize,
     regenerate,
     loadSmiles,
+    detectBondsAction,
+    importFile,
     exportFile,
     snapshot,
     topologyChanged,

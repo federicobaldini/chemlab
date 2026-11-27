@@ -154,6 +154,11 @@ const tooltip = computed(() => {
   return null;
 });
 
+function onDrop(ev: DragEvent) {
+  const file = ev.dataTransfer?.files?.[0];
+  if (file) sb.importFile(file);
+}
+
 const hint = computed(() => {
   switch (sb.ui.tool) {
     case 'add':
@@ -173,7 +178,13 @@ const hint = computed(() => {
 
 <template>
   <div class="viewport">
-    <div ref="host" class="canvas-host" :class="`tool-${sb.ui.tool}`" />
+    <div
+      ref="host"
+      class="canvas-host"
+      :class="`tool-${sb.ui.tool}`"
+      @dragover.prevent
+      @drop.prevent="onDrop"
+    />
     <div
       v-if="tooltip"
       class="tooltip"
@@ -186,7 +197,7 @@ const hint = computed(() => {
     <div class="hint">{{ hint }}</div>
     <div v-if="!sb.model.value.atoms.length" class="empty-state">
       <p>Pick an element from the periodic table and click here to start,</p>
-      <p>or load a molecule from SMILES.</p>
+      <p>load a molecule from SMILES, or drop an .xyz / .mol file here.</p>
     </div>
     <div v-if="sb.ui.busy" class="busy"><span class="spinner" />{{ sb.ui.busy }}</div>
   </div>

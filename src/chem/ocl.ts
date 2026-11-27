@@ -68,6 +68,25 @@ export async function modelFromSmiles(smiles: string): Promise<MoleculeModel> {
   return embed(mol);
 }
 
+/**
+ * Reads a Molfile (V2000/V3000) or the first record of an SD file. Coordinates are kept
+ * when the file is 3D; flat 2D drawings get a fresh 3D conformer.
+ */
+export async function modelFromMolfile(text: string): Promise<MoleculeModel> {
+  const lib = await loadOCL();
+  const record = text.split(/^\$\$\$\$/m)[0];
+  let mol: Molecule;
+  try {
+    mol = lib.Molecule.fromMolfile(record);
+  } catch (e) {
+    throw new Error(`Invalid Molfile: ${(e as Error).message ?? e}`);
+  }
+  if (!mol.getAllAtoms()) throw new Error('The Molfile contains no atoms');
+  let is3D = false;
+  for (let i = 0; i < mol.getAllAtoms(); i++) if (Math.abs(mol.getAtomZ(i)) > 1e-3) is3D = true;
+  return is3D ? oclToModel(mol) : embed(mol);
+}
+
 /** Regenerates 3D coordinates from the model topology alone. */
 export async function regenerate3D(m: MoleculeModel): Promise<MoleculeModel> {
   const lib = await loadOCL();

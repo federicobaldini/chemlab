@@ -7,6 +7,14 @@ import type { DisplayStyle } from '../render/viewer';
 const emit = defineEmits<{ fit: [] }>();
 const sb = useSandbox();
 const smiles = ref('');
+const fileInput = ref<HTMLInputElement>();
+
+function onFile(ev: Event) {
+  const input = ev.target as HTMLInputElement;
+  const file = input.files?.[0];
+  if (file) sb.importFile(file);
+  input.value = '';
+}
 
 const tools: { id: Tool; label: string; key: string; icon: string }[] = [
   { id: 'add', label: 'Add', key: 'A', icon: '＋' },
@@ -102,6 +110,9 @@ function loadExample(ev: Event) {
       <button class="action" :disabled="!!sb.ui.busy" title="New 3D conformer from the topology alone (OpenChemLib)" @click="sb.regenerate()">
         Regenerate conformer
       </button>
+      <button class="action" :disabled="!!sb.ui.busy" title="Bond every pair of atoms closer than the sum of their covalent radii + 0.4 Å" @click="sb.detectBondsAction()">
+        Detect bonds
+      </button>
       <label class="toggle">
         <input v-model="sb.ui.livePhysics" type="checkbox" />
         <span>Real-time physics</span>
@@ -118,6 +129,10 @@ function loadExample(ev: Event) {
         <option value="">Examples…</option>
         <option v-for="e in examples" :key="e.name" :value="e.smiles">{{ e.name }}</option>
       </select>
+      <button class="action" :disabled="!!sb.ui.busy" title="Open an .xyz, .mol or .sdf file (or drop it on the 3D view)" @click="fileInput?.click()">
+        Import file…
+      </button>
+      <input ref="fileInput" type="file" accept=".xyz,.mol,.sdf,.mdl" hidden @change="onFile" />
     </section>
 
     <section>

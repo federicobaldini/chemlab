@@ -28,7 +28,12 @@ npm run build
 - **Rendering:** atoms are drawn as *impostors*: one quad per atom, with a ray-sphere
   intersection in the fragment shader and correct depth. Bonds are instanced cylinders. Three
   styles: ball and stick, sticks, van der Waals.
-- **Import/export:** SMILES in; V3000 Molfile and XYZ out.
+- **Bond detection:** *Detect bonds* bonds every pair of atoms closer than the sum of their
+  covalent radii + 0.4 Å. When the structure has explicit hydrogens, double and triple bonds
+  are perceived from the remaining open valences (benzene, CO₂, sulfones, phosphates…).
+- **Import/export:** SMILES, `.xyz` (bonds perceived from distances) and `.mol`/`.sdf` in,
+  via the *Import file…* button or by dropping the file on the 3D view; V3000 Molfile and XYZ
+  out.
 
 ### Shortcuts
 
@@ -55,6 +60,7 @@ src/
     forcefield.ts   simplified force field for every element (real time)
     geometry.ts     VSEPR placement of new atoms
     molfile.ts      V3000 Molfile, XYZ, Hill formula
+    perception.ts   bond detection from distances, bond-order perception, XYZ parser
   render/
     impostor.ts     impostor spheres (GLSL)
     viewer.ts       Three.js scene, analytic picking, dragging
@@ -89,4 +95,6 @@ With `?debug` in the URL, the app state and the viewer are available in the cons
   configuration, are not reproduced.
 - **Conjugation:** apart from aromaticity, the simplified force field ignores it. For example,
   amide planarity only comes from *Optimize geometry* (MMFF94).
-- Bonds must be created explicitly: there is no distance-based bond detection.
+- **Bond-order perception** is a greedy heuristic: it handles neutral organic molecules and
+  common hypervalent S/P/halogen compounds, but not charge-separated groups (nitro, N-oxides)
+  or metal complexes, whose bonds stay single.
