@@ -43,7 +43,7 @@ type Vec3 = [number, number, number];
 
 const S3 = Math.sqrt(3) / 2;
 /** Ideal polyhedra: positions and the preferred order for lone pairs. */
-const POLYHEDRA: Record<number, { slots: Vec3[]; lpOrder: number[] }> = {
+export const POLYHEDRA: Record<number, { slots: Vec3[]; lpOrder: number[] }> = {
   // trigonal bipyramid: lone pairs go equatorial
   5: { slots: [[1, 0, 0], [-0.5, S3, 0], [-0.5, -S3, 0], [0, 0, 1], [0, 0, -1]], lpOrder: [0, 1, 2, 3, 4] },
   // octahedron: the second lone pair goes trans to the first
