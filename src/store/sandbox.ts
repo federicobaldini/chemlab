@@ -1,0 +1,546 @@
+import { computed, reactive, ref, shallowRef } from 'vue';
+import {
+  addAtom,
+  addBond,
+  atomById,
+  cloneModel,
+  emptyModel,
+  findBond,
+  fragmentOf,
+  neighbors,
+  removeAtom,
+  removeBond,
+  type BondOrder,
+  type MoleculeModel,
+} from '../chem/model';
+import { ForceField } from '../chem/forcefield';
+import { freeDirections, idealBondLength, placeNewAtom } from '../chem/geometry';
+import { analyze, smilesProblem, type Analysis } from '../chem/rdkit';
+import { canUseMMFF, modelFromSmiles, optimizeMMFF, regenerate3D } from '../chem/ocl';
+import { toMolfileV3000, toXYZ } from '../chem/molfile';
+import type { DisplayStyle } from '../render/viewer';
+
+export type Tool = 'move' | 'add' | 'bond' | 'erase';
+
+export interface Toast {
+  id: number;
+  text: string;
+  kind: 'info' | 'success' | 'warning' | 'error';
+}
+
+const MAX_UNDO = 100;
+
+function createSandbox() {
+  /** The model is mutated in place; `geometryVersion`/`topologyVersion` signal changes. */
+  const model = shallowRef<MoleculeModel>(emptyModel());
+  const topologyVersion = ref(0);
+  const geometryVersion = ref(0);
+
+  const ui = reactive({
+    tool: 'add' as Tool,
+    element: 'C',
+    bondOrder: 1 as BondOrder,
+    style: 'ballstick' as DisplayStyle,
+    livePhysics: true,
+    showGrid: true,
+    busy: '' as string,
+  });
+
+  const selection = reactive({
+    atoms: new Set<number>(),
+    bonds: new Set<number>(),
+    /** First atom picked with the "bond" tool. */
+    bondStart: null as number | null,
+  });
+
+  const hover = reactive({
+    atom: null as number | null,
+    bond: null as number | null,
+    x: 0,
+    y: 0,
+  });
+
+  const analysis = shallowRef<Analysis | null>(null);
+  const energy = ref<{ method: string; value: number | null; note?: string } | null>(null);
+  const toasts = ref<Toast[]>([]);
+  let toastId = 0;
+
+  function toast(text: string, kind: Toast['kind'] = 'info', ms = 3500) {
+    const id = ++toastId;
+    toasts.value = [...toasts.value, { id, text, kind }];
+    setTimeout(() => (toasts.value = toasts.value.filter((t) => t.id !== id)), ms);
+  }
+
+  // ------------------------------------------------------------ undo/redo
+  const undoStack: MoleculeModel[] = [];
+  const redoStack: MoleculeModel[] = [];
+  const canUndo = ref(false);
+  const canRedo = ref(false);
+
+  function snapshot() {
+    undoStack.push(cloneModel(model.value));
+    if (undoStack.length > MAX_UNDO) undoStack.shift();
+    redoStack.length = 0;
+    canUndo.value = true;
+    canRedo.value = false;
+  }
+
+  function undo() {
+    const prev = undoStack.pop();
+    if (!prev) return;
+    redoStack.push(cloneModel(model.value));
+    replaceModel(prev, false);
+    canUndo.value = undoStack.length > 0;
+    canRedo.value = true;
+  }
+
+  function redo() {
+    const next = redoStack.pop();
+    if (!next) return;
+    undoStack.push(cloneModel(model.value));
+    replaceModel(next, false);
+    canUndo.value = true;
+    canRedo.value = redoStack.length > 0;
+  }
+
+  // ------------------------------------------------------------ change tracking
+  let analysisTimer: ReturnType<typeof setTimeout> | null = null;
+  let analysisSeq = 0;
+
+  function scheduleAnalysis() {
+    if (analysisTimer) clearTimeout(analysisTimer);
+    analysisTimer = setTimeout(async () => {
+      const seq = ++analysisSeq;
+      try {
+        const r = await analyze(model.value);
+        if (seq === analysisSeq) {
+          const prev = analysis.value?.aromaticBonds;
+          analysis.value = r;
+          // aromaticity affects the force field: rebuild it when it changed
+          const changed = !prev || prev.size !== r.aromaticBonds.size || [...r.aromaticBonds].some((b) => !prev.has(b));
+          if (changed && dragAtom == null) ff = null;
+        }
+      } catch (e) {
+        console.error(e);
+      }
+    }, 120);
+  }
+
+  /** Call after every topology change (atoms/bonds/charges). */
+  function topologyChanged() {
+    ff = null;
+    energy.value = null;
+    // prune the selection
+    const ids = new Set(model.value.atoms.map((a) => a.id));
+    for (const id of [...selection.atoms]) if (!ids.has(id)) selection.atoms.delete(id);
+    const bids = new Set(model.value.bonds.map((b) => b.id));
+    for (const id of [...selection.bonds]) if (!bids.has(id)) selection.bonds.delete(id);
+    if (selection.bondStart != null && !ids.has(selection.bondStart)) selection.bondStart = null;
+    if (hover.atom != null && !ids.has(hover.atom)) hover.atom = null;
+    if (hover.bond != null && !bids.has(hover.bond)) hover.bond = null;
+    topologyVersion.value++;
+    geometryVersion.value++;
+    scheduleAnalysis();
+  }
+
+  function geometryChanged() {
+    geometryVersion.value++;
+  }
+
+  function replaceModel(m: MoleculeModel, recordUndo = true) {
+    if (recordUndo) snapshot();
+    selection.atoms.clear();
+    selection.bonds.clear();
+    selection.bondStart = null;
+    model.value = m;
+    topologyChanged();
+  }
+
+  // ------------------------------------------------------------ live physics
+  let ff: ForceField | null = null;
+  /** Relaxation frames left after an edit. */
+  let settleFrames = 0;
+  let dragAtom: number | null = null;
+  let animation: { from: Map<number, [number, number, number]>; to: Map<number, [number, number, number]>; t: number; dur: number } | null = null;
+
+  function getFF(): ForceField {
+    if (!ff) ff = new ForceField(model.value, { aromaticBonds: analysis.value?.aromaticBonds });
+    return ff;
+  }
+
+  function settle(frames = 45) {
+    if (!ui.livePhysics) return;
+    const f = getFF();
+    // sync the force field positions with the model
+    for (const a of model.value.atoms) f.setPosition(a.id, a.x, a.y, a.z);
+    f.resetDynamics();
+    settleFrames = Math.max(settleFrames, frames);
+  }
+
+  /** Advances the simulation: called every frame by the viewer. */
+  function tick(dt: number) {
+    if (animation) {
+      animation.t += dt;
+      const k = Math.min(1, animation.t / animation.dur);
+      const e = k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2;
+      for (const a of model.value.atoms) {
+        const p0 = animation.from.get(a.id), p1 = animation.to.get(a.id);
+        if (!p0 || !p1) continue;
+        a.x = p0[0] + (p1[0] - p0[0]) * e;
+        a.y = p0[1] + (p1[1] - p0[1]) * e;
+        a.z = p0[2] + (p1[2] - p0[2]) * e;
+      }
+      if (k >= 1) animation = null;
+      geometryChanged();
+      return;
+    }
+    if (!ui.livePhysics || !model.value.atoms.length) return;
+    if (dragAtom == null && settleFrames <= 0) return;
+    const f = getFF();
+    const budget = model.value.atoms.length > 1500 ? 4 : model.value.atoms.length > 300 ? 10 : 25;
+    const res = f.minimize(budget, 0.02);
+    f.writeBack(model.value);
+    geometryChanged();
+    if (dragAtom == null) {
+      settleFrames--;
+      if (res.maxGrad < 0.02) settleFrames = 0;
+    }
+  }
+
+  function animateTo(coords: Map<number, [number, number, number]>, dur = 0.6) {
+    const from = new Map(model.value.atoms.map((a) => [a.id, [a.x, a.y, a.z] as [number, number, number]]));
+    animation = { from, to: coords, t: 0, dur };
+    settleFrames = 0;
+  }
+
+  // ------------------------------------------------------------ editing operations
+  function addAtomAt(symbol: string, p: { x: number; y: number; z: number }) {
+    snapshot();
+    const a = addAtom(model.value, symbol, p);
+    topologyChanged();
+    return a;
+  }
+
+  /** Adds an atom bonded to `centerId` at the geometrically ideal position. */
+  function growFrom(centerId: number, symbol: string, order: BondOrder) {
+    snapshot();
+    const m = model.value;
+    const [x, y, z] = placeNewAtom(m, centerId, symbol, order);
+    const a = addAtom(m, symbol, { x, y, z });
+    addBond(m, centerId, a.id, order);
+    topologyChanged();
+    settle();
+    return a;
+  }
+
+  function connect(a: number, b: number, order: BondOrder) {
+    const m = model.value;
+    const existing = findBond(m, a, b);
+    snapshot();
+    if (existing) existing.order = order;
+    else addBond(m, a, b, order);
+    topologyChanged();
+    settle();
+  }
+
+  function cycleBondOrder(bondId: number) {
+    const b = model.value.bonds.find((x) => x.id === bondId);
+    if (!b) return;
+    snapshot();
+    b.order = ((b.order % 3) + 1) as BondOrder;
+    topologyChanged();
+    settle();
+  }
+
+  function setBondOrder(bondId: number, order: BondOrder) {
+    const b = model.value.bonds.find((x) => x.id === bondId);
+    if (!b || b.order === order) return;
+    snapshot();
+    b.order = order;
+    topologyChanged();
+    settle();
+  }
+
+  function erase(kind: 'atom' | 'bond', id: number) {
+    snapshot();
+    if (kind === 'atom') {
+      // deleting a heavy atom also deletes its terminal hydrogens
+      const m = model.value;
+      const hs = neighbors(m, id)
+        .filter((n) => n.atom.symbol === 'H' && neighbors(m, n.atom.id).length === 1)
+        .map((n) => n.atom.id);
+      const atom = atomById(m, id);
+      removeAtom(m, id);
+      if (atom && atom.symbol !== 'H') hs.forEach((h) => removeAtom(m, h));
+    } else removeBond(model.value, id);
+    topologyChanged();
+    settle(20);
+  }
+
+  function eraseSelection() {
+    if (!selection.atoms.size && !selection.bonds.size) return;
+    snapshot();
+    for (const id of selection.bonds) removeBond(model.value, id);
+    for (const id of selection.atoms) removeAtom(model.value, id);
+    topologyChanged();
+  }
+
+  function setCharge(atomId: number, delta: number) {
+    const a = atomById(model.value, atomId);
+    if (!a) return;
+    snapshot();
+    a.charge = Math.max(-4, Math.min(4, a.charge + delta));
+    topologyChanged();
+  }
+
+  function changeElement(atomId: number, symbol: string) {
+    const a = atomById(model.value, atomId);
+    if (!a || a.symbol === symbol) return;
+    snapshot();
+    a.symbol = symbol;
+    topologyChanged();
+    settle();
+  }
+
+  function clearAll() {
+    replaceModel(emptyModel());
+  }
+
+  // ------------------------------------------------------------ dragging
+  function dragStart(atomId: number) {
+    snapshot();
+    dragAtom = atomId;
+    if (ui.livePhysics) {
+      const f = getFF();
+      for (const a of model.value.atoms) f.setPosition(a.id, a.x, a.y, a.z);
+      f.resetDynamics();
+      f.setFixed(atomId, true);
+    }
+  }
+
+  function dragMove(atomId: number, p: { x: number; y: number; z: number }) {
+    const a = atomById(model.value, atomId);
+    if (!a) return;
+    if (!ui.livePhysics) {
+      // without physics the whole fragment moves rigidly
+      const dx = p.x - a.x, dy = p.y - a.y, dz = p.z - a.z;
+      for (const id of fragmentOf(model.value, atomId)) {
+        const b = atomById(model.value, id)!;
+        b.x += dx; b.y += dy; b.z += dz;
+      }
+      geometryChanged();
+      return;
+    }
+    a.x = p.x; a.y = p.y; a.z = p.z;
+    getFF().setPosition(atomId, p.x, p.y, p.z);
+    geometryChanged();
+  }
+
+  function dragEnd(atomId: number) {
+    dragAtom = null;
+    ff?.setFixed(atomId, false);
+    settle(60);
+  }
+
+  // ------------------------------------------------------------ chemistry
+  async function withBusy<T>(label: string, fn: () => Promise<T>): Promise<T | undefined> {
+    ui.busy = label;
+    try {
+      return await fn();
+    } catch (e) {
+      toast((e as Error).message ?? String(e), 'error', 6000);
+      console.error(e);
+      return undefined;
+    } finally {
+      ui.busy = '';
+    }
+  }
+
+  /** Fills every open valence with hydrogens placed according to VSEPR. */
+  async function addHydrogens(record = true): Promise<number> {
+    const r = await analyze(model.value);
+    analysis.value = r;
+    if (!r.valid) {
+      toast('Fix the valence errors first', 'warning');
+      return 0;
+    }
+    if (!r.implicitH.size) return 0;
+    if (record) snapshot();
+    const m = model.value;
+    let added = 0;
+    for (const [id, n] of r.implicitH) {
+      const center = atomById(m, id)!;
+      const dirs = freeDirections(m, id, n);
+      const len = idealBondLength(center.symbol, 'H');
+      for (const d of dirs) {
+        const h = addAtom(m, 'H', { x: center.x + d[0] * len, y: center.y + d[1] * len, z: center.z + d[2] * len });
+        addBond(m, id, h.id);
+        added++;
+      }
+    }
+    topologyChanged();
+    settle(80);
+    return added;
+  }
+
+  async function addHydrogensAction() {
+    await withBusy('Adding hydrogens…', async () => {
+      const n = await addHydrogens();
+      toast(n ? `Added ${n} hydrogen${n === 1 ? '' : 's'}` : 'No open valences', n ? 'success' : 'info');
+    });
+  }
+
+  function removeHydrogens() {
+    const m = model.value;
+    const hs = m.atoms.filter((a) => a.symbol === 'H' && a.charge === 0 && neighbors(m, a.id).length === 1);
+    if (!hs.length) return;
+    snapshot();
+    hs.forEach((h) => removeAtom(m, h.id));
+    topologyChanged();
+    toast(`Removed ${hs.length} hydrogen${hs.length === 1 ? '' : 's'}`, 'info');
+  }
+
+  /** Geometry optimization: MMFF94s+ when possible, otherwise the VSEPR force field. */
+  async function optimize() {
+    if (!model.value.atoms.length) return;
+    await withBusy('Optimizing geometry…', async () => {
+      snapshot();
+      const added = await addHydrogens(false);
+      if (added) toast(`Added ${added} missing hydrogen${added === 1 ? '' : 's'}`, 'info');
+      const r = analysis.value;
+      if (r && !r.valid) throw new Error('The structure has valence errors: cannot optimize');
+      const check = canUseMMFF(model.value);
+      if (check.ok) {
+        try {
+          const res = await optimizeMMFF(model.value);
+          animateTo(res.coords);
+          energy.value = { method: 'MMFF94s+', value: res.energyAfter };
+          toast(`MMFF94s+: energy ${res.energyBefore.toFixed(1)} → ${res.energyAfter.toFixed(1)} kcal/mol`, 'success', 5000);
+          return;
+        } catch (e) {
+          toast(`${(e as Error).message}. Falling back to the VSEPR force field.`, 'warning', 6000);
+        }
+      } else {
+        toast(`${check.reason}: using the simplified VSEPR force field`, 'warning', 6000);
+      }
+      const f = new ForceField(model.value, { aromaticBonds: analysis.value?.aromaticBonds });
+      f.relaxFully();
+      const coords = new Map<number, [number, number, number]>();
+      f.ids.forEach((id, i) => coords.set(id, [f.pos[3 * i], f.pos[3 * i + 1], f.pos[3 * i + 2]]));
+      animateTo(coords);
+      ff = null;
+      energy.value = { method: 'VSEPR (simplified)', value: null, note: 'Not a physical energy: geometry only' };
+    });
+  }
+
+  async function regenerate() {
+    if (!model.value.atoms.length) return;
+    await withBusy('Generating 3D conformer…', async () => {
+      const r = await analyze(model.value);
+      if (!r.valid) throw new Error('The structure has valence errors');
+      const m = await regenerate3D(model.value);
+      replaceModel(m);
+      toast('New 3D conformer generated', 'success');
+      return true;
+    });
+  }
+
+  async function loadSmiles(smiles: string) {
+    const s = smiles.trim();
+    if (!s) return false;
+    return (
+      (await withBusy('Reading SMILES…', async () => {
+        const problem = await smilesProblem(s);
+        if (problem) throw new Error(`Invalid SMILES: ${problem}`);
+        const m = await modelFromSmiles(s);
+        replaceModel(m);
+        toast(`Loaded: ${s}`, 'success');
+        return true;
+      })) ?? false
+    );
+  }
+
+  function exportFile(kind: 'mol' | 'xyz') {
+    const m = model.value;
+    if (!m.atoms.length) return;
+    const name = analysis.value?.formula?.replace(/[^\w]/g, '') || 'molecule';
+    const text = kind === 'mol' ? toMolfileV3000(m, name) : toXYZ(m, analysis.value?.smiles ?? name);
+    const blob = new Blob([text], { type: 'chemical/x-mdl-molfile' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${name}.${kind}`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  // ------------------------------------------------------------ derived state
+  const atomFlags = computed(() => {
+    const map = new Map<number, 3 | 4>();
+    for (const i of analysis.value?.issues ?? []) map.set(i.atomId, i.severity === 'error' ? 3 : 4);
+    return map;
+  });
+
+  const selectedAtom = computed(() => {
+    void topologyVersion.value;
+    if (selection.atoms.size !== 1) return null;
+    return atomById(model.value, [...selection.atoms][0]) ?? null;
+  });
+
+  const selectedBond = computed(() => {
+    void topologyVersion.value;
+    if (selection.bonds.size !== 1) return null;
+    return model.value.bonds.find((b) => b.id === [...selection.bonds][0]) ?? null;
+  });
+
+  return {
+    model,
+    topologyVersion,
+    geometryVersion,
+    ui,
+    selection,
+    hover,
+    analysis,
+    energy,
+    toasts,
+    toast,
+    canUndo,
+    canRedo,
+    undo,
+    redo,
+    atomFlags,
+    selectedAtom,
+    selectedBond,
+    tick,
+    settle,
+    addAtomAt,
+    growFrom,
+    connect,
+    cycleBondOrder,
+    setBondOrder,
+    erase,
+    eraseSelection,
+    setCharge,
+    changeElement,
+    clearAll,
+    dragStart,
+    dragMove,
+    dragEnd,
+    addHydrogensAction,
+    removeHydrogens,
+    optimize,
+    regenerate,
+    loadSmiles,
+    exportFile,
+    snapshot,
+    topologyChanged,
+  };
+}
+
+export type Sandbox = ReturnType<typeof createSandbox>;
+
+let instance: Sandbox | null = null;
+export function useSandbox(): Sandbox {
+  if (!instance) instance = createSandbox();
+  return instance;
+}
