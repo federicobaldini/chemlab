@@ -18,6 +18,7 @@
  */
 import { element, valenceElectrons } from './elements';
 import type { MoleculeModel } from './model';
+import { Minimizer } from './minimizer';
 
 const K_BOND = 350;
 const K_ANGLE = 60;
@@ -142,16 +143,7 @@ function rotationFromFrames(from: [Vec3, Vec3, Vec3], to: [Vec3, Vec3, Vec3]): (
   };
 }
 
-export class ForceField {
-  readonly nAtoms: number;
-  /** Number of particles (equal to the number of atoms). */
-  readonly n: number;
-  readonly ids: number[];
-  private index: Map<number, number>;
-  pos: Float64Array;
-  private vel: Float64Array;
-  private grad: Float64Array;
-  private fixed: Uint8Array;
+export class ForceField extends Minimizer {
 
   private bonds: number[] = []; // i, j
   private bondR0: number[] = [];
@@ -169,16 +161,10 @@ export class ForceField {
   private excluded: Set<number>;
   private stericEnabled: boolean;
 
-  // FIRE state
-  private dt = 0.02;
-  private alpha = 0.1;
-  private nPositive = 0;
-
   constructor(model: MoleculeModel, opts: ForceFieldOptions = {}) {
+    super(model);
     const atoms = model.atoms;
-    this.nAtoms = this.n = atoms.length;
-    this.ids = atoms.map((a) => a.id);
-    const index = (this.index = new Map(atoms.map((a, i) => [a.id, i])));
+    const index = this.index;
     const aromatic = opts.aromaticBonds ?? new Set<number>();
 
     const adj: { j: number; order: number }[][] = atoms.map(() => []);
@@ -197,15 +183,6 @@ export class ForceField {
       return Math.max(0, Math.floor((ve - a.charge - bo) / 2));
     });
 
-    this.pos = new Float64Array(this.n * 3);
-    this.vel = new Float64Array(this.n * 3);
-    this.grad = new Float64Array(this.n * 3);
-    this.fixed = new Uint8Array(this.n);
-    atoms.forEach((a, i) => {
-      this.pos[3 * i] = a.x;
-      this.pos[3 * i + 1] = a.y;
-      this.pos[3 * i + 2] = a.z;
-    });
 
     // Bonds
     for (const b of model.bonds) {
@@ -275,15 +252,15 @@ export class ForceField {
     // Steric exclusions (1-2 and 1-3)
     this.excluded = new Set();
     const key = (a: number, b: number) => (a < b ? a * this.n + b : b * this.n + a);
-    for (let i = 0; i < this.nAtoms; i++) {
+    for (let i = 0; i < this.n; i++) {
       for (const a of adj[i]) {
         this.excluded.add(key(i, a.j));
         for (const b of adj[a.j]) if (b.j !== i) this.excluded.add(key(i, b.j));
       }
     }
-    this.stericR = new Float64Array(this.nAtoms);
+    this.stericR = new Float64Array(this.n);
     els.forEach((e, i) => (this.stericR[i] = e.vdwRadius * STERIC_SCALE));
-    this.stericEnabled = this.nAtoms <= (opts.stericLimit ?? 5000);
+    this.stericEnabled = this.n <= (opts.stericLimit ?? 5000);
   }
 
   /**
@@ -305,31 +282,6 @@ export class ForceField {
           this.polyCos0.push(vdot(slots[map[a]], slots[map[b]]));
         }
       }
-    }
-  }
-
-  setFixed(atomId: number, fixed: boolean): void {
-    const i = this.index.get(atomId);
-    if (i != null) this.fixed[i] = fixed ? 1 : 0;
-  }
-
-  setPosition(atomId: number, x: number, y: number, z: number): void {
-    const i = this.index.get(atomId);
-    if (i == null) return;
-    this.pos[3 * i] = x;
-    this.pos[3 * i + 1] = y;
-    this.pos[3 * i + 2] = z;
-  }
-
-  /** Copies the atom positions back into the model. */
-  writeBack(model: MoleculeModel): void {
-    const index = new Map(this.ids.map((id, i) => [id, i]));
-    for (const a of model.atoms) {
-      const i = index.get(a.id);
-      if (i == null) continue;
-      a.x = this.pos[3 * i];
-      a.y = this.pos[3 * i + 1];
-      a.z = this.pos[3 * i + 2];
     }
   }
 
@@ -466,7 +418,7 @@ export class ForceField {
 
   private steric(withGradient: boolean): number {
     const p = this.pos, g = this.grad, R = this.stericR;
-    const n = this.nAtoms;
+    const n = this.n;
     let maxR = 0;
     for (let i = 0; i < n; i++) maxR = Math.max(maxR, R[i]);
     const cell = 2 * maxR || 1;
@@ -507,73 +459,11 @@ export class ForceField {
     return E;
   }
 
-  /** Resets the minimizer "memory" (call after changing the geometry from outside). */
-  resetDynamics(): void {
-    this.vel.fill(0);
-    this.dt = 0.02;
-    this.alpha = 0.1;
-    this.nPositive = 0;
-  }
-
-  /**
-   * FIRE minimization (Bitzek et al., PRL 2006). Returns the final energy and the
-   * largest gradient component.
-   */
-  minimize(maxSteps = 200, gradTol = 0.05): { energy: number; maxGrad: number; steps: number } {
-    const DT_MAX = 0.08, F_INC = 1.1, F_DEC = 0.5, ALPHA0 = 0.1, F_ALPHA = 0.99, N_MIN = 5, MAX_MOVE = 0.15;
-    const p = this.pos, v = this.vel, g = this.grad, n = this.n;
-    let E = 0, maxGrad = 0, step = 0;
-    for (; step < maxSteps; step++) {
-      E = this.computeEnergy(true);
-      for (let i = 0; i < n; i++) if (this.fixed[i]) g[3 * i] = g[3 * i + 1] = g[3 * i + 2] = 0;
-      maxGrad = 0;
-      let P = 0, vn = 0, fn = 0;
-      for (let q = 0; q < 3 * n; q++) {
-        const f = -g[q];
-        maxGrad = Math.max(maxGrad, Math.abs(f));
-        P += f * v[q];
-        vn += v[q] * v[q];
-        fn += f * f;
-      }
-      if (maxGrad < gradTol) break;
-      vn = Math.sqrt(vn);
-      fn = Math.sqrt(fn) || 1;
-      for (let q = 0; q < 3 * n; q++) v[q] = (1 - this.alpha) * v[q] + (this.alpha * vn * -g[q]) / fn;
-      if (P > 0) {
-        if (++this.nPositive > N_MIN) {
-          this.dt = Math.min(this.dt * F_INC, DT_MAX);
-          this.alpha *= F_ALPHA;
-        }
-      } else {
-        this.nPositive = 0;
-        this.dt *= F_DEC;
-        this.alpha = ALPHA0;
-        v.fill(0);
-      }
-      for (let i = 0; i < n; i++) {
-        if (this.fixed[i]) continue;
-        let dx = 0, dy = 0, dz = 0;
-        // semi-implicit Euler (unit mass)
-        v[3 * i] -= this.dt * g[3 * i];
-        v[3 * i + 1] -= this.dt * g[3 * i + 1];
-        v[3 * i + 2] -= this.dt * g[3 * i + 2];
-        dx = this.dt * v[3 * i]; dy = this.dt * v[3 * i + 1]; dz = this.dt * v[3 * i + 2];
-        const len = Math.hypot(dx, dy, dz);
-        if (len > MAX_MOVE) {
-          const s = MAX_MOVE / len;
-          dx *= s; dy *= s; dz *= s;
-        }
-        p[3 * i] += dx; p[3 * i + 1] += dy; p[3 * i + 2] += dz;
-      }
-    }
-    return { energy: E, maxGrad, steps: step };
-  }
-
   /**
    * Full relaxation: minimize, reassign the polyhedra of hypervalent centers based on
    * the new geometry, then minimize again.
    */
-  relaxFully(rounds = 3): void {
+  override relaxFully(rounds = 3): void {
     for (let r = 0; r < rounds; r++) {
       this.resetDynamics();
       for (let k = 0; k < 8; k++) if (this.minimize(500, 1e-4).maxGrad < 1e-4) break;
@@ -581,10 +471,5 @@ export class ForceField {
       this.reassignPolyhedra();
     }
     this.resetDynamics();
-  }
-
-  /** Gradient accessor (for tests). */
-  gradient(): Float64Array {
-    return this.grad;
   }
 }
