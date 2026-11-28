@@ -9,6 +9,7 @@ import type { MoleculeModel } from '../chem/model';
 import { ImpostorSpheres } from './impostor';
 
 export type DisplayStyle = 'ballstick' | 'spacefill' | 'stick';
+export type DragMode = 'atom' | 'translate' | 'rotate';
 
 export type Pick =
   | { kind: 'atom'; id: number; point: THREE.Vector3 }
@@ -21,8 +22,12 @@ export interface ViewerEvents {
   onHover(pick: Pick | null, screen: { x: number; y: number }): void;
   /** Returns true if the atom can be dragged with the current tool. */
   canDrag(atomId: number): boolean;
-  onDragStart(atomId: number): void;
+  /** mode: 'atom' (plain drag), 'translate' (Shift: whole molecule), 'rotate' (Alt: whole molecule). */
+  onDragStart(atomId: number, mode: DragMode): void;
+  /** New position of the grabbed atom ('atom' and 'translate' modes). */
   onDrag(atomId: number, pos: THREE.Vector3): void;
+  /** Incremental rotation in world space ('rotate' mode). */
+  onRotate(axis: THREE.Vector3, angle: number): void;
   onDragEnd(atomId: number): void;
   onFrame(dt: number): void;
 }
@@ -77,7 +82,13 @@ export class Viewer {
   private frameHandle = 0;
   private lastTime = performance.now();
   private pointerDown: { x: number; y: number; t: number; pick: Pick; button: number } | null = null;
-  private dragging: { atomId: number; plane: THREE.Plane; offset: THREE.Vector3 } | null = null;
+  private dragging: {
+    atomId: number;
+    plane: THREE.Plane;
+    offset: THREE.Vector3;
+    mode: DragMode;
+    last: { x: number; y: number };
+  } | null = null;
   private grid: THREE.GridHelper;
 
   private container: HTMLElement;
@@ -432,7 +443,8 @@ export class Viewer {
       this.raycaster.setFromCamera(this.ndc(ev), this.camera);
       const hit = new THREE.Vector3();
       this.raycaster.ray.intersectPlane(plane, hit);
-      this.dragging = { atomId: pick.id, plane, offset: center.clone().sub(hit) };
+      const mode: DragMode = ev.altKey ? 'rotate' : ev.shiftKey ? 'translate' : 'atom';
+      this.dragging = { atomId: pick.id, plane, offset: center.clone().sub(hit), mode, last: { x: ev.clientX, y: ev.clientY } };
       this.controls.enabled = false;
       this.renderer.domElement.setPointerCapture(ev.pointerId);
     }
@@ -447,7 +459,20 @@ export class Viewer {
       if (!moved && !this.dragStarted) return;
       if (!this.dragStarted) {
         this.dragStarted = true;
-        this.events.onDragStart(this.dragging.atomId);
+        this.events.onDragStart(this.dragging.atomId, this.dragging.mode);
+      }
+      if (this.dragging.mode === 'rotate') {
+        // Trackball-like: horizontal motion turns about the camera's up axis,
+        // vertical motion about its right axis
+        const dx = ev.clientX - this.dragging.last.x, dy = ev.clientY - this.dragging.last.y;
+        this.dragging.last = { x: ev.clientX, y: ev.clientY };
+        const len = Math.hypot(dx, dy);
+        if (len < 1e-3) return;
+        const up = new THREE.Vector3(0, 1, 0).applyQuaternion(this.camera.quaternion);
+        const right = new THREE.Vector3(1, 0, 0).applyQuaternion(this.camera.quaternion);
+        const axis = up.multiplyScalar(dx).add(right.multiplyScalar(dy)).normalize();
+        this.events.onRotate(axis, len * 0.01);
+        return;
       }
       this.raycaster.setFromCamera(this.ndc(ev), this.camera);
       const hit = new THREE.Vector3();

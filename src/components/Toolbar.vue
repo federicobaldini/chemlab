@@ -3,6 +3,7 @@ import { ref } from 'vue';
 import { useSandbox, type Tool } from '../store/sandbox';
 import type { BondOrder } from '../chem/model';
 import type { DisplayStyle } from '../render/viewer';
+import { EXAMPLE_GROUPS } from '../chem/examples';
 
 const emit = defineEmits<{ fit: [] }>();
 const sb = useSandbox();
@@ -35,22 +36,6 @@ const styles: { v: DisplayStyle; label: string }[] = [
   { v: 'spacefill', label: 'Van der Waals' },
 ];
 
-const examples: { name: string; smiles: string }[] = [
-  { name: 'Water', smiles: 'O' },
-  { name: 'Methane', smiles: 'C' },
-  { name: 'Ethanol', smiles: 'CCO' },
-  { name: 'Benzene', smiles: 'c1ccccc1' },
-  { name: 'Cyclohexane', smiles: 'C1CCCCC1' },
-  { name: 'Glucose', smiles: 'OC[C@H]1OC(O)[C@H](O)[C@@H](O)[C@@H]1O' },
-  { name: 'Aspirin', smiles: 'CC(=O)Oc1ccccc1C(=O)O' },
-  { name: 'Caffeine', smiles: 'Cn1cnc2c1c(=O)n(C)c(=O)n2C' },
-  { name: 'Paracetamol', smiles: 'CC(=O)Nc1ccc(O)cc1' },
-  { name: 'Ibuprofen', smiles: 'CC(C)Cc1ccc(cc1)C(C)C(=O)O' },
-  { name: 'Alanine', smiles: 'C[C@@H](C(=O)O)N' },
-  { name: 'Cholesterol', smiles: 'C[C@H](CCCC(C)C)[C@H]1CC[C@@H]2[C@@]1(CC[C@H]3[C@H]2CC=C4[C@@]3(CC[C@@H](C4)O)C)C' },
-  { name: 'Sulfur hexafluoride', smiles: 'FS(F)(F)(F)(F)F' },
-  { name: 'Xenon tetrafluoride', smiles: 'F[Xe](F)(F)F' },
-];
 
 async function load() {
   if (await sb.loadSmiles(smiles.value)) smiles.value = '';
@@ -58,7 +43,9 @@ async function load() {
 
 function loadExample(ev: Event) {
   const sel = ev.target as HTMLSelectElement;
-  if (sel.value) sb.loadSmiles(sel.value);
+  const [g, i] = sel.value.split(':').map(Number);
+  const example = EXAMPLE_GROUPS[g]?.items[i];
+  if (example) sb.loadSmiles(example.smiles, example.name);
   sel.value = '';
 }
 </script>
@@ -129,13 +116,19 @@ function loadExample(ev: Event) {
 
     <section>
       <h3>Load molecule</h3>
+      <div class="segmented mode" title="Replace the scene, or add the molecule next to the ones already there">
+        <button :class="{ active: sb.ui.loadMode === 'replace' }" @click="sb.ui.loadMode = 'replace'">Replace</button>
+        <button :class="{ active: sb.ui.loadMode === 'add' }" @click="sb.ui.loadMode = 'add'">Add to scene</button>
+      </div>
       <form class="smiles" @submit.prevent="load">
         <input v-model="smiles" placeholder="SMILES, e.g. CC(=O)O" spellcheck="false" />
-        <button type="submit" :disabled="!smiles.trim()">Load</button>
+        <button type="submit" :disabled="!smiles.trim()">{{ sb.ui.loadMode === 'add' ? 'Add' : 'Load' }}</button>
       </form>
       <select class="examples" @change="loadExample">
         <option value="">Examples…</option>
-        <option v-for="e in examples" :key="e.name" :value="e.smiles">{{ e.name }}</option>
+        <optgroup v-for="(g, gi) in EXAMPLE_GROUPS" :key="g.label" :label="g.label">
+          <option v-for="(e, ei) in g.items" :key="e.name" :value="`${gi}:${ei}`">{{ e.name }}</option>
+        </optgroup>
       </select>
       <button class="action" :disabled="!!sb.ui.busy" title="Open an .xyz, .mol or .sdf file (or drop it on the 3D view)" @click="fileInput?.click()">
         Import file…
@@ -274,6 +267,12 @@ h3 {
 .ff-select {
   padding: 2px 6px;
   font-size: 12px;
+}
+.segmented.mode button {
+  width: auto;
+  flex: 1;
+  font-size: 12px;
+  padding: 4px 6px;
 }
 .smiles {
   display: flex;

@@ -98,12 +98,13 @@ onMounted(() => {
     onClick,
     onHover,
     canDrag: () => sb.ui.tool === 'move',
-    onDragStart: (id) => {
+    onDragStart: (id, mode) => {
       sb.hover.atom = sb.hover.bond = null;
-      sb.dragStart(id);
+      sb.dragStart(id, mode);
     },
     onDrag: (id, p) => sb.dragMove(id, p),
-    onDragEnd: (id) => sb.dragEnd(id),
+    onRotate: (axis, angle) => sb.dragRotate(axis, angle),
+    onDragEnd: () => sb.dragEnd(),
     onFrame: (dt) => sb.tick(dt),
   });
   viewer.setModel(sb.model.value);
@@ -123,6 +124,7 @@ watch(sb.model, (m) => {
 });
 watch(sb.topologyVersion, pushState);
 watch(sb.geometryVersion, () => viewer?.updatePositions());
+watch(sb.fitRequest, () => requestAnimationFrame(() => viewer?.fitView()));
 watch(
   () => [sb.ui.style, sb.analysis.value, sb.atomFlags.value, sb.selection.atoms.size, sb.selection.bonds.size, sb.selection.bondStart],
   pushState,
@@ -170,7 +172,7 @@ const hint = computed(() => {
     case 'erase':
       return 'Click an atom or a bond to delete it';
     case 'move':
-      return 'Drag an atom to move it · click to select (Shift: multiple) · drag empty space to rotate';
+      return 'Drag an atom to move it · Shift+drag: move the whole molecule · Alt+drag: rotate it · click to select (Shift: multiple)';
   }
   return '';
 });

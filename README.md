@@ -34,7 +34,11 @@ npm run build
   are perceived from the remaining open valences (benzene, CO₂, sulfones, phosphates…).
 - **Import/export:** SMILES, `.xyz` (bonds perceived from distances) and `.mol`/`.sdf` in,
   via the *Import file…* button or by dropping the file on the 3D view; V3000 Molfile and XYZ
-  out.
+  out. With *Add to scene* a new molecule is placed next to the ones already there instead of
+  replacing them. The *Examples* menu has about 40 well-known molecules (drugs, hormones,
+  nucleobases, amino acids, inorganic compounds).
+- **Moving molecules:** with the *Move* tool, Shift+drag moves a whole molecule and Alt+drag
+  rotates it, so it can be pushed against another one.
 
 ### Shortcuts
 
@@ -45,6 +49,7 @@ npm run build
 | `1` `2` `3` | Bond order (on the bond under the mouse, otherwise the default order) |
 | `Alt`+click on an atom | Replace it with the current element |
 | `Shift`+click | Multiple selection (Move) / keep building the chain (Bond) |
+| `Shift`+drag / `Alt`+drag | Move / rotate a whole molecule (Move tool) |
 | `Delete` / `Backspace` | Delete the selection |
 | `⌘/Ctrl+Z`, `⌘/Ctrl+Shift+Z` | Undo / Redo |
 | `X` | Fit the molecule in view |

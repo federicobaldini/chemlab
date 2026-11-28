@@ -58,7 +58,7 @@ onMounted(async () => {
   window.addEventListener('keydown', onKey);
   try {
     await Promise.all([loadRDKit(), loadOCL()]);
-    await sb.loadSmiles('Cn1cnc2c1c(=O)n(C)c(=O)n2C');
+    await sb.loadSmiles('Cn1cnc2c1c(=O)n(C)c(=O)n2C', 'Caffeine', 'replace');
   } catch (e) {
     loadError.value = (e as Error).message ?? String(e);
   } finally {

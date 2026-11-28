@@ -1,6 +1,9 @@
 import { computed, reactive, ref, shallowRef } from 'vue';
 import {
   addAtom,
+  appendModel,
+  placeBeside,
+  type Atom,
   addBond,
   atomById,
   cloneModel,
@@ -28,6 +31,12 @@ export type Tool = 'move' | 'add' | 'bond' | 'erase';
 /** Force field for "Optimize geometry": 'auto' tries MMFF94s+, then UFF. */
 export type Optimizer = 'auto' | 'mmff' | 'uff';
 
+/** What loading a molecule does: replace the scene or add the molecule next to it. */
+export type LoadMode = 'replace' | 'add';
+
+/** Dragging an atom: the atom alone, its whole molecule (translate) or a rotation of it. */
+export type DragMode = 'atom' | 'translate' | 'rotate';
+
 export interface Toast {
   id: number;
   text: string;
@@ -49,6 +58,7 @@ function createSandbox() {
     style: 'ballstick' as DisplayStyle,
     livePhysics: true,
     optimizer: 'auto' as Optimizer,
+    loadMode: 'replace' as LoadMode,
     showGrid: true,
     busy: '' as string,
   });
@@ -70,6 +80,8 @@ function createSandbox() {
   const analysis = shallowRef<Analysis | null>(null);
   const energy = ref<{ method: string; value: number | null; note?: string } | null>(null);
   const toasts = ref<Toast[]>([]);
+  /** Incremented to ask the viewer to frame the whole scene. */
+  const fitRequest = ref(0);
   let toastId = 0;
 
   function toast(text: string, kind: Toast['kind'] = 'info', ms = 3500) {
@@ -169,6 +181,14 @@ function createSandbox() {
   /** Relaxation frames left after an edit. */
   let settleFrames = 0;
   let dragAtom: number | null = null;
+  /** Atoms moved by the drag (one atom, or a whole molecule). */
+  let dragSet = new Set<number>();
+  /**
+   * Atoms held fixed by the physics while dragging. When translating a molecule only the
+   * grabbed atom is held, so the rest can turn freely (e.g. a radical facing its partner).
+   */
+  let dragFixed = new Set<number>();
+  let dragMode: DragMode = 'atom';
   let animation: { from: Map<number, [number, number, number]>; to: Map<number, [number, number, number]>; t: number; dur: number } | null = null;
 
   function buildForceField(): { engine: Minimizer; name: 'UFF' | 'VSEPR' } {
@@ -184,7 +204,11 @@ function createSandbox() {
   }
 
   function getFF(): Minimizer {
-    if (!ff) ff = buildForceField().engine;
+    if (!ff) {
+      ff = buildForceField().engine;
+      // the force field can be rebuilt mid-drag (e.g. after a bond forms): keep the grip
+      for (const id of dragFixed) ff.setFixed(id, true);
+    }
     return ff;
   }
 
@@ -327,38 +351,71 @@ function createSandbox() {
   }
 
   // ------------------------------------------------------------ dragging
-  function dragStart(atomId: number) {
+  /**
+   * Starts a drag. 'atom' moves one atom (with physics the rest follows through the bonds;
+   * without physics the whole molecule moves); 'translate' and 'rotate' move the whole
+   * molecule rigidly, so it can be pushed against another one.
+   */
+  function dragStart(atomId: number, mode: DragMode = 'atom') {
     snapshot();
     dragAtom = atomId;
+    dragMode = mode === 'atom' && !ui.livePhysics ? 'translate' : mode;
+    dragSet = dragMode === 'atom' ? new Set([atomId]) : fragmentOf(model.value, atomId);
+    dragFixed = dragMode === 'rotate' ? new Set(dragSet) : new Set([atomId]);
     if (ui.livePhysics) {
       const f = getFF();
       for (const a of model.value.atoms) f.setPosition(a.id, a.x, a.y, a.z);
       f.resetDynamics();
-      f.setFixed(atomId, true);
+      for (const id of dragFixed) f.setFixed(id, true);
     }
+  }
+
+  function moveDragged(update: (a: Atom) => void) {
+    const f = ui.livePhysics ? getFF() : null;
+    for (const id of dragSet) {
+      const a = atomById(model.value, id);
+      if (!a) continue;
+      update(a);
+      f?.setPosition(id, a.x, a.y, a.z);
+    }
+    geometryChanged();
   }
 
   function dragMove(atomId: number, p: { x: number; y: number; z: number }) {
     const a = atomById(model.value, atomId);
     if (!a) return;
-    if (!ui.livePhysics) {
-      // without physics the whole fragment moves rigidly
-      const dx = p.x - a.x, dy = p.y - a.y, dz = p.z - a.z;
-      for (const id of fragmentOf(model.value, atomId)) {
-        const b = atomById(model.value, id)!;
-        b.x += dx; b.y += dy; b.z += dz;
-      }
-      geometryChanged();
-      return;
-    }
-    a.x = p.x; a.y = p.y; a.z = p.z;
-    getFF().setPosition(atomId, p.x, p.y, p.z);
-    geometryChanged();
+    const dx = p.x - a.x, dy = p.y - a.y, dz = p.z - a.z;
+    moveDragged((b) => {
+      b.x += dx; b.y += dy; b.z += dz;
+    });
   }
 
-  function dragEnd(atomId: number) {
+  /** Rotates the dragged molecule about its centroid (axis: unit vector, angle in radians). */
+  function dragRotate(axis: { x: number; y: number; z: number }, angle: number) {
+    if (dragMode !== 'rotate' || !dragSet.size) return;
+    let cx = 0, cy = 0, cz = 0;
+    const atoms = [...dragSet].map((id) => atomById(model.value, id)!).filter(Boolean);
+    for (const a of atoms) {
+      cx += a.x; cy += a.y; cz += a.z;
+    }
+    cx /= atoms.length; cy /= atoms.length; cz /= atoms.length;
+    const c = Math.cos(angle), s = Math.sin(angle), { x: ux, y: uy, z: uz } = axis;
+    moveDragged((a) => {
+      // Rodrigues' rotation of (a - centroid)
+      const vx = a.x - cx, vy = a.y - cy, vz = a.z - cz;
+      const d = ux * vx + uy * vy + uz * vz;
+      const wx = uy * vz - uz * vy, wy = uz * vx - ux * vz, wz = ux * vy - uy * vx;
+      a.x = cx + vx * c + wx * s + ux * d * (1 - c);
+      a.y = cy + vy * c + wy * s + uy * d * (1 - c);
+      a.z = cz + vz * c + wz * s + uz * d * (1 - c);
+    });
+  }
+
+  function dragEnd() {
     dragAtom = null;
-    ff?.setFixed(atomId, false);
+    if (ff) for (const id of dragFixed) ff.setFixed(id, false);
+    dragSet = new Set();
+    dragFixed = new Set();
     settle(60);
   }
 
@@ -472,16 +529,32 @@ function createSandbox() {
     });
   }
 
-  async function loadSmiles(smiles: string) {
+  /**
+   * Puts a molecule in the scene: replaces it, or (`add`) places the molecule next to the
+   * existing ones. `name` is shown instead of the SMILES when given.
+   */
+  function putInScene(m: MoleculeModel, label: string, mode: LoadMode = ui.loadMode) {
+    if (mode === 'add' && model.value.atoms.length) {
+      snapshot();
+      placeBeside(model.value, m);
+      appendModel(model.value, m);
+      topologyChanged();
+      fitRequest.value++;
+      toast(`Added: ${label}`, 'success');
+    } else {
+      replaceModel(m);
+      toast(`Loaded: ${label}`, 'success');
+    }
+  }
+
+  async function loadSmiles(smiles: string, name?: string, mode: LoadMode = ui.loadMode) {
     const s = smiles.trim();
     if (!s) return false;
     return (
       (await withBusy('Reading SMILES…', async () => {
         const problem = await smilesProblem(s);
         if (problem) throw new Error(`Invalid SMILES: ${problem}`);
-        const m = await modelFromSmiles(s);
-        replaceModel(m);
-        toast(`Loaded: ${s}`, 'success');
+        putInScene(await modelFromSmiles(s), name ?? s, mode);
         return true;
       })) ?? false
     );
@@ -519,12 +592,10 @@ function createSandbox() {
         m = emptyModel();
         for (const a of parseXYZ(text)) addAtom(m, a.symbol, a);
         const res = perceiveBonds(m);
-        replaceModel(m);
-        toast(`Loaded ${file.name}: ${m.atoms.length} atoms, ${res.added} bonds perceived from distances`, 'success', 5000);
+        putInScene(m, `${file.name} (${m.atoms.length} atoms, ${res.added} bonds perceived from distances)`);
       } else if (ext === 'mol' || ext === 'sdf' || ext === 'mdl') {
         m = await modelFromMolfile(text);
-        replaceModel(m);
-        toast(`Loaded ${file.name}: ${m.atoms.length} atoms`, 'success');
+        putInScene(m, `${file.name} (${m.atoms.length} atoms)`);
       } else {
         throw new Error(`Unsupported file type: .${ext} (use .xyz, .mol or .sdf)`);
       }
@@ -596,7 +667,9 @@ function createSandbox() {
     clearAll,
     dragStart,
     dragMove,
+    dragRotate,
     dragEnd,
+    fitRequest,
     addHydrogensAction,
     removeHydrogens,
     optimize,

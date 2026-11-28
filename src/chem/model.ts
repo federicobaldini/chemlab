@@ -126,3 +126,43 @@ export function centroid(m: MoleculeModel): { x: number; y: number; z: number } 
   const n = m.atoms.length;
   return { x: x / n, y: y / n, z: z / n };
 }
+
+/** Appends a copy of `source` to `target` (new ids). Returns the ids of the added atoms. */
+export function appendModel(target: MoleculeModel, source: MoleculeModel): number[] {
+  const idMap = new Map<number, number>();
+  const added: number[] = [];
+  for (const a of source.atoms) {
+    const id = target.nextId++;
+    idMap.set(a.id, id);
+    target.atoms.push({ ...a, id });
+    added.push(id);
+  }
+  for (const b of source.bonds) {
+    target.bonds.push({ id: target.nextId++, a: idMap.get(b.a)!, b: idMap.get(b.b)!, order: b.order });
+  }
+  return added;
+}
+
+/** A new model containing copies of both molecules. */
+export function mergeModels(a: MoleculeModel, b: MoleculeModel): MoleculeModel {
+  const m = cloneModel(a);
+  appendModel(m, b);
+  return m;
+}
+
+/**
+ * Translates `source` (in place) so that it sits next to `target` along +x, `gap` Å from
+ * the target's bounding box and centered on it in y and z.
+ */
+export function placeBeside(target: MoleculeModel, source: MoleculeModel, gap = 3): void {
+  if (!target.atoms.length || !source.atoms.length) return;
+  const maxX = Math.max(...target.atoms.map((a) => a.x));
+  const minX = Math.min(...source.atoms.map((a) => a.x));
+  const ct = centroid(target), cs = centroid(source);
+  const dx = maxX + gap - minX, dy = ct.y - cs.y, dz = ct.z - cs.z;
+  for (const a of source.atoms) {
+    a.x += dx;
+    a.y += dy;
+    a.z += dz;
+  }
+}
