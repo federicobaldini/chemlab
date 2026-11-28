@@ -39,6 +39,10 @@ npm run build
   nucleobases, amino acids, inorganic compounds).
 - **Moving molecules:** with the *Move* tool, Shift+drag moves a whole molecule and Alt+drag
   rotates it, so it can be pushed against another one.
+- **Bond on contact:** two atoms of different molecules bond when they touch if they can:
+  two radicals (2 CH₃· → ethane, H· + Cl· → HCl), or a proton and a lone pair
+  (H₂O + H⁺ → H₃O⁺, OH⁻ + H⁺ → H₂O). Saturated molecules never react. The *Reactive species*
+  examples are there to try it.
 
 ### Shortcuts
 
@@ -111,3 +115,7 @@ With `?debug` in the URL, the app state and the viewer are available in the cons
 - **Bond-order perception** is a greedy heuristic: it handles neutral organic molecules and
   common hypervalent S/P/halogen compounds, but not charge-separated groups (nitro, N-oxides)
   or metal complexes, whose bonds stay single.
+- **Bond on contact is not a reaction simulation.** It is a rule on top of the force field:
+  no activation barriers, no transition states, no bond breaking, no reaction energy
+  released. While two reactive atoms approach, their van der Waals repulsion is replaced by a
+  Morse attraction about as deep as a real single bond.

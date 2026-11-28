@@ -1,4 +1,4 @@
-import { computed, reactive, ref, shallowRef } from 'vue';
+import { computed, reactive, ref, shallowRef, watch } from 'vue';
 import {
   addAtom,
   appendModel,
@@ -23,6 +23,7 @@ import { freeDirections, idealBondLength, placeNewAtom } from '../chem/geometry'
 import { analyze, smilesProblem, type Analysis } from '../chem/rdkit';
 import { canUseMMFF, modelFromMolfile, modelFromSmiles, optimizeMMFF, regenerate3D } from '../chem/ocl';
 import { assignBondOrders, detectBonds, parseXYZ, perceiveBonds } from '../chem/perception';
+import { applyContact, findContact, protonIds, reactiveFlags, reactivePairs } from '../chem/reactivity';
 import { toMolfileV3000, toXYZ } from '../chem/molfile';
 import type { DisplayStyle } from '../render/viewer';
 
@@ -59,6 +60,7 @@ function createSandbox() {
     livePhysics: true,
     optimizer: 'auto' as Optimizer,
     loadMode: 'replace' as LoadMode,
+    bondOnContact: true,
     showGrid: true,
     busy: '' as string,
   });
@@ -82,6 +84,8 @@ function createSandbox() {
   const toasts = ref<Toast[]>([]);
   /** Incremented to ask the viewer to frame the whole scene. */
   const fitRequest = ref(0);
+  /** Open valences by atom id (from RDKit), kept up to date between analyses. */
+  let openValence = new Map<number, number>();
   let toastId = 0;
 
   function toast(text: string, kind: Toast['kind'] = 'info', ms = 3500) {
@@ -133,11 +137,10 @@ function createSandbox() {
       try {
         const r = await analyze(model.value);
         if (seq === analysisSeq) {
-          const prev = analysis.value?.aromaticBonds;
           analysis.value = r;
-          // aromaticity affects the force field: rebuild it when it changed
-          const changed = !prev || prev.size !== r.aromaticBonds.size || [...r.aromaticBonds].some((b) => !prev.has(b));
-          if (changed && dragAtom == null) ff = null;
+          openValence = new Map(r.implicitH);
+          // aromaticity and reactivity flags are part of the force field: rebuild it
+          ff = null;
         }
       } catch (e) {
         console.error(e);
@@ -175,6 +178,12 @@ function createSandbox() {
     topologyChanged();
   }
 
+  // reactivity flags are baked into the force field
+  watch(
+    () => ui.bondOnContact,
+    () => (ff = null),
+  );
+
   // ------------------------------------------------------------ live physics
   /** Live-physics engine: UFF when it covers every element, else the VSEPR model. */
   let ff: Minimizer | null = null;
@@ -195,7 +204,9 @@ function createSandbox() {
     const aromaticBonds = analysis.value?.aromaticBonds;
     if (canUseUFF(model.value).ok) {
       try {
-        return { engine: new UFF(model.value, { aromaticBonds }), name: 'UFF' };
+        const flags = ui.bondOnContact ? reactiveFlags(model.value, openValence) : new Map<number, number>();
+        const opts = { aromaticBonds, reactivePairs: reactivePairs(model.value, flags), protons: protonIds(model.value, flags) };
+        return { engine: new UFF(model.value, opts), name: 'UFF' };
       } catch (e) {
         console.warn('UFF setup failed, using the VSEPR force field', e);
       }
@@ -245,10 +256,25 @@ function createSandbox() {
     const res = f.minimize(budget, 0.02);
     f.writeBack(model.value);
     geometryChanged();
+    checkContacts();
     if (dragAtom == null) {
       settleFrames--;
       if (res.maxGrad < 0.02) settleFrames = 0;
     }
+  }
+
+  /** Bond on contact: forms at most one bond per call (see reactivity.ts). */
+  function checkContacts() {
+    if (!ui.bondOnContact || animation) return;
+    const m = model.value;
+    const contact = findContact(m, reactiveFlags(m, openValence));
+    if (!contact) return;
+    if (dragAtom == null) snapshot();
+    applyContact(m, contact, openValence);
+    const A = atomById(m, contact.a)!, B = atomById(m, contact.b)!;
+    topologyChanged();
+    settle(90);
+    toast(contact.kind === 'radical' ? `Bond formed: ${A.symbol}–${B.symbol}` : `Proton transfer: ${A.symbol}–${B.symbol} bond, charge moved`, 'success', 2500);
   }
 
   function animateTo(coords: Map<number, [number, number, number]>, dur = 0.6) {
@@ -379,6 +405,7 @@ function createSandbox() {
       f?.setPosition(id, a.x, a.y, a.z);
     }
     geometryChanged();
+    if (!ui.livePhysics) checkContacts();
   }
 
   function dragMove(atomId: number, p: { x: number; y: number; z: number }) {

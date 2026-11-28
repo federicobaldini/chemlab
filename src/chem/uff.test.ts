@@ -4,6 +4,8 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import { analyze, setRDKitWasmLocation } from './rdkit';
 import { modelFromSmiles, setOCLResourceLoader } from './ocl';
 import { assignUffTypes, canUseUFF, UFF } from './uff';
+import { reactiveFlags, reactivePairs } from './reactivity';
+import { mergeModels } from './model';
 import { addAtom, addBond, emptyModel } from './model';
 
 beforeAll(() => {
@@ -60,6 +62,30 @@ describe('UFF', () => {
       }
     },
   );
+
+  it('Morse attraction between reactive pairs: gradient matches finite differences', async () => {
+    const a = await modelFromSmiles('[CH3]');
+    const b = await modelFromSmiles('[CH3]');
+    for (const x of b.atoms) x.x += 3;
+    const m = mergeModels(a, b);
+    const r = await analyze(m);
+    const pairs = reactivePairs(m, reactiveFlags(m, new Map(r.implicitH)));
+    expect(pairs).toHaveLength(1);
+    const ff = new UFF(m, { reactivePairs: pairs, vdwCutoff: Infinity });
+    expect(ff.energyTerms().reactive).toBeLessThan(0);
+    ff.computeEnergy(true);
+    const g = Float64Array.from(ff.gradient());
+    const h = 1e-6;
+    for (let q = 0; q < ff.pos.length; q++) {
+      const x0 = ff.pos[q];
+      ff.pos[q] = x0 + h;
+      const ep = ff.computeEnergy(false);
+      ff.pos[q] = x0 - h;
+      const em = ff.computeEnergy(false);
+      ff.pos[q] = x0;
+      expect(Math.abs((ep - em) / (2 * h) - g[q])).toBeLessThan(1e-3 * Math.max(1, Math.abs(g[q])));
+    }
+  });
 
   it('assigns the expected atom types', async () => {
     const m = await modelFromSmiles('CC(N)=O');

@@ -131,7 +131,7 @@ export async function analyze(m: MoleculeModel): Promise<Analysis> {
       result.issues.push({
         atomId: id,
         severity: 'warning',
-        message: `${atom.symbol}: ${n} open valence${n === 1 ? '' : 's'} (missing H)`,
+        message: `${atom.symbol}: ${n} open valence${n === 1 ? '' : 's'} (missing H or radical)`,
       });
     }
     // Canonical SMILES without explicit H

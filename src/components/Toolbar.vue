@@ -112,6 +112,10 @@ function loadExample(ev: Event) {
         <input v-model="sb.ui.livePhysics" type="checkbox" />
         <span>Real-time physics</span>
       </label>
+      <label class="toggle" title="Atoms with open valences (radicals) bond when they touch, and a proton H⁺ bonds to a lone pair (O, N, S). Saturated molecules never react.">
+        <input v-model="sb.ui.bondOnContact" type="checkbox" />
+        <span>Bond on contact</span>
+      </label>
     </section>
 
     <section>

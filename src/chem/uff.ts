@@ -24,6 +24,7 @@ import { element, valenceElectrons } from './elements';
 import { assignToPolyhedron, POLYHEDRA } from './forcefield';
 import { Minimizer } from './minimizer';
 import type { MoleculeModel } from './model';
+import type { ReactivePair } from './reactivity';
 
 type Vec3 = [number, number, number];
 
@@ -51,6 +52,13 @@ interface UffType {
 const G = 332.06;
 const LAMBDA = 0.1332;
 const K_POLYHEDRON = 150;
+/**
+ * Morse attraction between atoms about to bond on contact. The depth is close to a real
+ * single-bond energy (C–C ≈ 85 kcal/mol): weaker wells cannot pay for the pyramidalization
+ * a radical needs to bond, and the two partners get stuck at ~2.4 Å.
+ */
+const MORSE_DEPTH = 80;
+const MORSE_WIDTH = 1.2;
 
 /** Coordination polyhedra for metal types: square planar ('4'), TBP ('5'), octahedral ('6'). */
 const METAL_POLYHEDRA: Record<string, Vec3[]> = {
@@ -95,6 +103,14 @@ export interface UffOptions {
   aromaticBonds?: Set<number>;
   /** van der Waals cutoff as a multiple of the pair's x_ij (Infinity = no cutoff). */
   vdwCutoff?: number;
+  /**
+   * Pairs of atoms (in different molecules) that would bond on contact, see
+   * reactivity.ts. Their van der Waals repulsion is replaced by a Morse attraction that
+   * models the bond about to form.
+   */
+  reactivePairs?: ReactivePair[];
+  /** Bare protons: no electron cloud, so no van der Waals interactions at all. */
+  protons?: number[];
 }
 
 interface Neighbor {
@@ -233,6 +249,10 @@ export class UFF extends Minimizer {
   private vdwD: Float64Array;
   private excluded = new Set<number>();
   private vdwCutoff: number;
+  private noVdw: Uint8Array;
+  private noVdwPairs = new Set<number>();
+  /** Morse attraction: i, j, r0 */
+  private morse: number[] = [];
 
   constructor(model: MoleculeModel, opts: UffOptions = {}) {
     super(model);
@@ -245,6 +265,11 @@ export class UFF extends Minimizer {
     const sym = model.atoms.map((a) => a.symbol);
     const n = this.n;
     this.vdwCutoff = opts.vdwCutoff ?? 2.5;
+    this.noVdw = new Uint8Array(n);
+    for (const id of opts.protons ?? []) {
+      const i = this.index.get(id);
+      if (i != null) this.noVdw[i] = 1;
+    }
 
     // Bond stretch
     for (let i = 0; i < n; i++) {
@@ -406,6 +431,12 @@ export class UFF extends Minimizer {
         for (const b of adj[a.j]) if (b.j !== i) this.excluded.add(i < b.j ? i * n + b.j : b.j * n + i);
       }
     }
+    for (const pr of opts.reactivePairs ?? []) {
+      const i = this.index.get(pr.a), j = this.index.get(pr.b);
+      if (i == null || j == null) continue;
+      this.noVdwPairs.add(i < j ? i * n + j : j * n + i);
+      this.morse.push(i, j, bondRestLength(1, P[i], P[j]));
+    }
     this.vdwX = Float64Array.from(P.map((p) => p.x1));
     this.vdwD = Float64Array.from(P.map((p) => p.D1));
   }
@@ -449,7 +480,8 @@ export class UFF extends Minimizer {
       this.polyhedronEnergy(withGradient) +
       this.torsionEnergy(withGradient) +
       this.inversionEnergy(withGradient) +
-      this.vdwEnergy(withGradient)
+      this.vdwEnergy(withGradient) +
+      this.morseEnergy(withGradient)
     );
   }
 
@@ -462,6 +494,7 @@ export class UFF extends Minimizer {
       torsion: this.torsionEnergy(false),
       inversion: this.inversionEnergy(false),
       vdw: this.vdwEnergy(false),
+      reactive: this.morseEnergy(false),
     };
   }
 
@@ -637,12 +670,33 @@ export class UFF extends Minimizer {
     return E;
   }
 
+  /** Morse attraction between atoms about to bond: D [(1 - e^(-a(r - r0)))² - 1]. */
+  private morseEnergy(withGradient: boolean): number {
+    const p = this.pos, g = this.grad;
+    const D = MORSE_DEPTH, A = MORSE_WIDTH;
+    let E = 0;
+    for (let t = 0, nm = this.morse.length / 3; t < nm; t++) {
+      const i = this.morse[3 * t], j = this.morse[3 * t + 1], r0 = this.morse[3 * t + 2];
+      const dx = p[3 * i] - p[3 * j], dy = p[3 * i + 1] - p[3 * j + 1], dz = p[3 * i + 2] - p[3 * j + 2];
+      const r = Math.hypot(dx, dy, dz) || 1e-9;
+      const e = Math.exp(-A * (r - r0));
+      E += D * ((1 - e) * (1 - e) - 1);
+      if (withGradient) {
+        const f = (2 * D * A * (1 - e) * e) / r;
+        g[3 * i] += f * dx; g[3 * i + 1] += f * dy; g[3 * i + 2] += f * dz;
+        g[3 * j] -= f * dx; g[3 * j + 1] -= f * dy; g[3 * j + 2] -= f * dz;
+      }
+    }
+    return E;
+  }
+
   private vdwEnergy(withGradient: boolean): number {
     const p = this.pos, g = this.grad, n = this.n, X = this.vdwX, D = this.vdwD;
     const cutMul = this.vdwCutoff;
     let E = 0;
     const pair = (i: number, j: number) => {
       if (this.excluded.has(i * n + j)) return;
+      if (this.noVdw[i] || this.noVdw[j] || this.noVdwPairs.has(i * n + j)) return;
       const xij = Math.sqrt(X[i] * X[j]);
       const dx = p[3 * i] - p[3 * j], dy = p[3 * i + 1] - p[3 * j + 1], dz = p[3 * i + 2] - p[3 * j + 2];
       const r2 = dx * dx + dy * dy + dz * dz;
