@@ -52,6 +52,8 @@ interface UffType {
 const G = 332.06;
 const LAMBDA = 0.1332;
 const K_POLYHEDRON = 150;
+/** Cap on the exponent of RDKit's small-angle penalty (e^8 ≈ 3000 kcal/mol). */
+const ANGLE_PENALTY_MAX_EXP = 8;
 /**
  * Morse attraction between atoms about to bond on contact. The depth is close to a real
  * single-bond energy (C–C ≈ 85 kcal/mol): weaker wells cannot pay for the pyramidalization
@@ -566,12 +568,14 @@ export class UFF extends Minimizer {
           e = (K / 16) * (8 * c * c - 8 * c * c * c * c);
           dEdc = (K / 16) * (16 * c - 32 * c * c * c);
       }
-      // RDKit's penalty against collapsing angles (only for the special orders)
+      // RDKit's penalty against collapsing angles (only for the special orders). The exponent
+      // is capped: uncapped, an sp2 angle at 29° costs ~1e11 kcal/mol, which minimization
+      // never meets but molecular dynamics can, and the resulting force blows the system up.
       if (order > 0 && c > 0.866) {
         const theta = Math.acos(c);
-        const pen = Math.exp(-20 * (theta - theta0 + 0.25));
+        const pen = Math.exp(Math.min(-20 * (theta - theta0 + 0.25), ANGLE_PENALTY_MAX_EXP));
         e += pen;
-        dEdc += (20 * pen) / Math.max(Math.sqrt(1 - c * c), 1e-8);
+        if (-20 * (theta - theta0 + 0.25) < ANGLE_PENALTY_MAX_EXP) dEdc += (20 * pen) / Math.max(Math.sqrt(1 - c * c), 1e-3);
       }
       E += e;
       if (withGradient) this.addCosGradient(i, j, k, dEdc);
