@@ -90,6 +90,9 @@ export class Viewer {
     last: { x: number; y: number };
   } | null = null;
   private grid: THREE.GridHelper;
+  /** Wireframe of the simulation container, if any. */
+  private container3d: THREE.LineSegments | null = null;
+  private containerBox: { center: [number, number, number]; size: number } | null = null;
 
   private container: HTMLElement;
   private events: ViewerEvents;
@@ -352,6 +355,11 @@ export class Viewer {
     if (!m || !m.atoms.length) return;
     const box = new THREE.Box3();
     for (const a of m.atoms) box.expandByPoint(new THREE.Vector3(a.x, a.y, a.z));
+    if (this.containerBox) {
+      const { center: c, size } = this.containerBox;
+      box.expandByPoint(new THREE.Vector3(c[0] - size / 2, c[1] - size / 2, c[2] - size / 2));
+      box.expandByPoint(new THREE.Vector3(c[0] + size / 2, c[1] + size / 2, c[2] + size / 2));
+    }
     const center = box.getCenter(new THREE.Vector3());
     const size = box.getSize(new THREE.Vector3()).length() + 3;
     const dist = size / (2 * Math.tan((this.camera.fov * Math.PI) / 360)) * 1.1;
@@ -373,6 +381,26 @@ export class Viewer {
       if (t < 1) requestAnimationFrame(step);
     };
     step();
+  }
+
+  /** Shows the simulation container (cube edges), or hides it with null. */
+  setContainer(box: { center: [number, number, number]; size: number } | null): void {
+    const same =
+      box && this.containerBox && box.size === this.containerBox.size && box.center.every((v, k) => v === this.containerBox!.center[k]);
+    if (same || (!box && !this.containerBox)) return;
+    if (this.container3d) {
+      this.scene.remove(this.container3d);
+      this.container3d.geometry.dispose();
+      (this.container3d.material as THREE.Material).dispose();
+      this.container3d = null;
+    }
+    this.containerBox = box ? { center: [...box.center] as [number, number, number], size: box.size } : null;
+    if (!box) return;
+    const geometry = new THREE.EdgesGeometry(new THREE.BoxGeometry(box.size, box.size, box.size));
+    const material = new THREE.LineBasicMaterial({ color: 0x5f7396, transparent: true, opacity: 0.7 });
+    this.container3d = new THREE.LineSegments(geometry, material);
+    this.container3d.position.set(...box.center);
+    this.scene.add(this.container3d);
   }
 
   setGridVisible(v: boolean): void {

@@ -34,7 +34,12 @@ function onKey(ev: KeyboardEvent) {
   }
   if (mod) return;
   const k = ev.key.toLowerCase();
-  if (ev.key === 'Delete' || ev.key === 'Backspace') sb.eraseSelection();
+  if (ev.key === ' ') {
+    if (t?.tagName === 'BUTTON') return; // the focused button handles Space itself
+    ev.preventDefault();
+    if (sb.sim.running) sb.stopSim();
+    else sb.startSim();
+  } else if (ev.key === 'Delete' || ev.key === 'Backspace') sb.eraseSelection();
   else if (ev.key === 'Escape') {
     sb.selection.atoms.clear();
     sb.selection.bonds.clear();

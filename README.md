@@ -43,6 +43,14 @@ npm run build
   two radicals (2 CH₃· → ethane, H· + Cl· → HCl), or a proton and a lone pair
   (H₂O + H⁺ → H₃O⁺, OH⁻ + H⁺ → H₂O). Saturated molecules never react. The *Reactive species*
   examples are there to try it.
+- **Molecular dynamics** (*Simulation* panel, Space to run/pause): atoms move with real masses
+  and velocities under the force field, at the temperature set by a Langevin thermostat
+  (10–3000 K). A closed *container* with soft walls fixes the volume; the pressure is measured
+  from the force the molecules exert on the walls and shown next to the ideal-gas value.
+  *Fill the container* adds many copies of a molecule at random positions. Combined with bond
+  on contact, molecules react by themselves: a container of methyl radicals turns into
+  ethane, protons in water become hydronium, and the energy released by each new bond shows
+  up as a jump in temperature that the thermostat then removes.
 
 ### Shortcuts
 
@@ -54,6 +62,7 @@ npm run build
 | `Alt`+click on an atom | Replace it with the current element |
 | `Shift`+click | Multiple selection (Move) / keep building the chain (Bond) |
 | `Shift`+drag / `Alt`+drag | Move / rotate a whole molecule (Move tool) |
+| `Space` | Run / pause the molecular dynamics |
 | `Delete` / `Backspace` | Delete the selection |
 | `⌘/Ctrl+Z`, `⌘/Ctrl+Shift+Z` | Undo / Redo |
 | `X` | Fit the molecule in view |
@@ -68,6 +77,8 @@ src/
     rdkit.ts        RDKit WASM: validation, implicit H, SMILES, InChI, descriptors
     ocl.ts          OpenChemLib: 3D conformers, MMFF94s+ optimization
     minimizer.ts    shared FIRE minimizer for the force fields
+    dynamics.ts     Langevin molecular dynamics, container walls, pressure
+    reactivity.ts   bond on contact
     uff.ts          Universal Force Field: atom typing and energy terms (src/data/uff-params.json)
     forcefield.ts   simplified VSEPR force field (fallback for Rf–Og)
     geometry.ts     VSEPR placement of new atoms
@@ -115,7 +126,13 @@ With `?debug` in the URL, the app state and the viewer are available in the cons
 - **Bond-order perception** is a greedy heuristic: it handles neutral organic molecules and
   common hypervalent S/P/halogen compounds, but not charge-separated groups (nitro, N-oxides)
   or metal complexes, whose bonds stay single.
-- **Bond on contact is not a reaction simulation.** It is a rule on top of the force field:
-  no activation barriers, no transition states, no bond breaking, no reaction energy
-  released. While two reactive atoms approach, their van der Waals repulsion is replaced by a
-  Morse attraction about as deep as a real single bond.
+- **Bond on contact is not a full reaction model.** It is a rule on top of the force field:
+  no activation barriers, no transition states, no bond breaking. While two reactive atoms
+  approach, their van der Waals repulsion is replaced by a Morse attraction about as deep as
+  a real single bond, which is also the energy the dynamics releases as heat.
+- **Molecular dynamics** reaches a few picoseconds of simulated time per second, so only
+  reactions without a barrier (radicals, protons) happen while you watch. The systems are
+  small (tens to hundreds of molecules), so readings fluctuate: the pressure shown is the
+  average since the conditions last changed. Real gases deviate from the ideal-gas value
+  (e.g. dense argon sits ~10% below it, as the van der Waals equation predicts). There are no
+  electrostatics, so ions and polar molecules do not attract each other.

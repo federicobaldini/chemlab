@@ -4,6 +4,7 @@ import { Viewer, type Pick } from '../render/viewer';
 import { useSandbox } from '../store/sandbox';
 import { atomById } from '../chem/model';
 import { element } from '../chem/elements';
+import SimStats from './SimStats.vue';
 
 const sb = useSandbox();
 const host = ref<HTMLDivElement>();
@@ -126,6 +127,11 @@ watch(sb.topologyVersion, pushState);
 watch(sb.geometryVersion, () => viewer?.updatePositions());
 watch(sb.fitRequest, () => requestAnimationFrame(() => viewer?.fitView()));
 watch(
+  () => [sb.sim.used, sb.sim.box, sb.sim.boxSize, ...sb.sim.center],
+  () => viewer?.setContainer(sb.sim.used && sb.sim.box ? { center: sb.sim.center, size: sb.sim.boxSize } : null),
+  { immediate: true },
+);
+watch(
   () => [sb.ui.style, sb.analysis.value, sb.atomFlags.value, sb.selection.atoms.size, sb.selection.bonds.size, sb.selection.bondStart],
   pushState,
 );
@@ -197,6 +203,7 @@ const hint = computed(() => {
       <span>{{ tooltip.sub }}</span>
     </div>
     <div class="hint">{{ hint }}</div>
+    <SimStats v-if="sb.sim.used" />
     <div v-if="!sb.model.value.atoms.length" class="empty-state">
       <p>Pick an element from the periodic table and click here to start,</p>
       <p>load a molecule from SMILES, or drop an .xyz / .mol file here.</p>

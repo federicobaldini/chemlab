@@ -8,6 +8,8 @@ import {
   atomById,
   cloneModel,
   emptyModel,
+  centroid,
+  packCopies,
   findBond,
   fragmentOf,
   neighbors,
@@ -23,7 +25,8 @@ import { freeDirections, idealBondLength, placeNewAtom } from '../chem/geometry'
 import { analyze, smilesProblem, type Analysis } from '../chem/rdkit';
 import { canUseMMFF, modelFromMolfile, modelFromSmiles, optimizeMMFF, regenerate3D } from '../chem/ocl';
 import { assignBondOrders, detectBonds, parseXYZ, perceiveBonds } from '../chem/perception';
-import { applyContact, findContact, protonIds, reactiveFlags, reactivePairs } from '../chem/reactivity';
+import { applyContact, CONTACT_REACH, findContact, protonIds, reactiveFlags, reactivePairs, type Contact } from '../chem/reactivity';
+import { Dynamics, KB, KCAL_A3_TO_ATM } from '../chem/dynamics';
 import { toMolfileV3000, toXYZ } from '../chem/molfile';
 import type { DisplayStyle } from '../render/viewer';
 
@@ -84,8 +87,44 @@ function createSandbox() {
   const toasts = ref<Toast[]>([]);
   /** Incremented to ask the viewer to frame the whole scene. */
   const fitRequest = ref(0);
+
+  /** Molecular dynamics settings. */
+  const sim = reactive({
+    running: false,
+    /** Thermostat temperature (K). */
+    temperature: 300,
+    /** Closed cubic container (fixed volume); off = open space. */
+    box: true,
+    /** Container edge (Å). */
+    boxSize: 24,
+    center: [0, 0, 0] as [number, number, number],
+    /** The container is shown once the simulation has been used. */
+    used: false,
+  });
+  /** Live readings of the simulation. */
+  const simStats = reactive({
+    /** Simulated time (ps). */
+    time: 0,
+    temperature: 0,
+    /**
+     * Pressure on the walls (atm), averaged since the conditions (temperature, volume,
+     * number of molecules) last changed: in a small system it fluctuates a lot.
+     */
+    pressure: null as number | null,
+    /** Ideal-gas pressure N k T / V for the same molecules (atm). */
+    idealPressure: null as number | null,
+    molecules: 0,
+    reactions: 0,
+  });
+  /** Time series for the charts: simulated time (ps), temperature (K), pressure (atm). */
+  const simHistory = shallowRef<{ t: number; T: number; P: number | null }[]>([]);
   /** Open valences by atom id (from RDKit), kept up to date between analyses. */
   let openValence = new Map<number, number>();
+  /**
+   * Bonds formed by bond-on-contact (atom-id pairs). UFF keeps them as Morse bonds, so the
+   * reaction conserves energy and releases the bond energy as heat.
+   */
+  let reactedBonds: [number, number][] = [];
   let toastId = 0;
 
   function toast(text: string, kind: Toast['kind'] = 'info', ms = 3500) {
@@ -205,7 +244,14 @@ function createSandbox() {
     if (canUseUFF(model.value).ok) {
       try {
         const flags = ui.bondOnContact ? reactiveFlags(model.value, openValence) : new Map<number, number>();
-        const opts = { aromaticBonds, reactivePairs: reactivePairs(model.value, flags), protons: protonIds(model.value, flags) };
+        const exists = (a: number, b: number) => !!findBond(model.value, a, b);
+        reactedBonds = reactedBonds.filter(([a, b]) => exists(a, b));
+        const opts = {
+          aromaticBonds,
+          reactivePairs: reactivePairs(model.value, flags),
+          protons: protonIds(model.value, flags),
+          morseBonds: reactedBonds,
+        };
         return { engine: new UFF(model.value, opts), name: 'UFF' };
       } catch (e) {
         console.warn('UFF setup failed, using the VSEPR force field', e);
@@ -234,6 +280,10 @@ function createSandbox() {
 
   /** Advances the simulation: called every frame by the viewer. */
   function tick(dt: number) {
+    if (sim.running && !animation) {
+      simTick();
+      return;
+    }
     if (animation) {
       animation.t += dt;
       const k = Math.min(1, animation.t / animation.dur);
@@ -263,6 +313,164 @@ function createSandbox() {
     }
   }
 
+  // ------------------------------------------------------------ molecular dynamics
+  let md: Dynamics | null = null;
+  let randomizeOnStart = true;
+  let lastHistory = 0;
+  /** Running pressure average and the conditions it belongs to. */
+  let pressureAvg = { key: '', sum: 0, n: 0, smooth: null as number | null };
+
+  function simBox() {
+    return sim.box ? { center: sim.center, size: sim.boxSize } : null;
+  }
+
+  /** Puts the container around the molecules (and enlarges it if they don't fit). */
+  function fitBoxToScene() {
+    const m = model.value;
+    if (!m.atoms.length) return;
+    const c = centroid(m);
+    sim.center = [c.x, c.y, c.z];
+    let extent = 0;
+    for (const a of m.atoms) extent = Math.max(extent, Math.abs(a.x - c.x), Math.abs(a.y - c.y), Math.abs(a.z - c.z));
+    sim.boxSize = Math.max(sim.boxSize, Math.ceil(2 * extent + 6));
+  }
+
+  function startSim() {
+    if (!model.value.atoms.length) {
+      toast('Add some molecules first', 'info');
+      return;
+    }
+    snapshot();
+    if (!sim.used) fitBoxToScene();
+    sim.used = true;
+    sim.running = true;
+    animation = null;
+  }
+
+  function stopSim() {
+    sim.running = false;
+    settleFrames = 0;
+  }
+
+  function resetSimReadings() {
+    md = null;
+    randomizeOnStart = true;
+    Object.assign(simStats, { time: 0, temperature: 0, pressure: null, idealPressure: null, reactions: 0 });
+    pressureAvg = { key: '', sum: 0, n: 0, smooth: null };
+    simHistory.value = [];
+  }
+
+  function countMolecules(m: MoleculeModel): number {
+    const parent = new Map(m.atoms.map((a) => [a.id, a.id]));
+    const find = (x: number): number => {
+      while (parent.get(x) !== x) x = parent.get(x)!;
+      return x;
+    };
+    for (const b of m.bonds) parent.set(find(b.a), find(b.b));
+    return new Set(m.atoms.map((a) => find(a.id))).size;
+  }
+
+  /** One frame of molecular dynamics: as many steps as fit in ~10 ms. */
+  function simTick() {
+    const m = model.value;
+    if (!m.atoms.length) return;
+    const f = getFF();
+    if (!md) {
+      md = new Dynamics(f, m, { temperature: sim.temperature, box: simBox() });
+      if (randomizeOnStart) md.randomizeVelocities(sim.temperature);
+      randomizeOnStart = false;
+    } else if (md.forceField !== f) {
+      md.attach(f, m);
+    }
+    md.temperature = sim.temperature;
+    md.box = simBox();
+
+    // Contact watch on precomputed reactive pairs (cheap enough to run every 2 steps)
+    const index = new Map(f.ids.map((id, i) => [id, i]));
+    const watch = ui.bondOnContact
+      ? reactivePairs(m, reactiveFlags(m, openValence)).map((p) => {
+          const A = atomById(m, p.a)!, B = atomById(m, p.b)!;
+          const reach = (p.kind === 'radical' ? CONTACT_REACH.radical : CONTACT_REACH.proton) * idealBondLength(A.symbol, B.symbol);
+          return { ...p, i: index.get(p.a)!, j: index.get(p.b)!, reach2: reach * reach };
+        })
+      : [];
+    let contact: Contact | null = null;
+    const stop = watch.length
+      ? () => {
+          const p = f.pos;
+          for (const w of watch) {
+            const dx = p[3 * w.i] - p[3 * w.j], dy = p[3 * w.i + 1] - p[3 * w.j + 1], dz = p[3 * w.i + 2] - p[3 * w.j + 2];
+            const d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 < w.reach2) {
+              contact = { a: w.a, b: w.b, kind: w.kind, distance: Math.sqrt(d2) };
+              return true;
+            }
+          }
+          return false;
+        }
+      : undefined;
+    const t0 = performance.now();
+    while (!contact && performance.now() - t0 < 10) md.step(10, stop, 2);
+    f.writeBack(m);
+    geometryChanged();
+
+    if (contact) {
+      const c = contact as Contact;
+      applyContact(m, c, openValence);
+      reactedBonds.push([c.a, c.b]);
+      const A = atomById(m, c.a)!, B = atomById(m, c.b)!;
+      simStats.reactions++;
+      topologyChanged();
+      // energy-conserving switch to the new force field: the bond energy becomes heat of
+      // the molecule that just formed
+      md.attach(getFF(), m, fragmentOf(m, c.a));
+      toast(`Reaction at ${(md.time / 1000).toFixed(2)} ps: ${A.symbol}–${B.symbol} bond formed`, 'success', 2000);
+    }
+
+    // Readings (exponentially smoothed: instantaneous values fluctuate a lot in a small system)
+    const T = md.kineticTemperature();
+    simStats.temperature = simStats.temperature ? simStats.temperature * 0.9 + T * 0.1 : T;
+    simStats.time = md.time / 1000;
+    simStats.molecules = countMolecules(m);
+    const P = md.takePressure();
+    const key = `${sim.temperature}|${sim.box}|${sim.boxSize}|${simStats.molecules}`;
+    if (key !== pressureAvg.key) pressureAvg = { key, sum: 0, n: 0, smooth: null };
+    if (P != null) {
+      pressureAvg.sum += P;
+      pressureAvg.n++;
+      pressureAvg.smooth = pressureAvg.smooth == null ? P : pressureAvg.smooth * 0.9 + P * 0.1;
+    }
+    simStats.pressure = P != null && pressureAvg.n ? pressureAvg.sum / pressureAvg.n : null;
+    simStats.idealPressure = sim.box ? ((simStats.molecules * KB * simStats.temperature) / sim.boxSize ** 3) * KCAL_A3_TO_ATM : null;
+    const now = performance.now();
+    if (now - lastHistory > 100) {
+      lastHistory = now;
+      const h = simHistory.value.length >= 300 ? simHistory.value.slice(1) : simHistory.value.slice();
+      h.push({ t: simStats.time, T: simStats.temperature, P: pressureAvg.smooth });
+      simHistory.value = h;
+    }
+  }
+
+  /** Adds `count` copies of a molecule at random positions inside the container. */
+  async function fillBox(smiles: string, name: string, count: number) {
+    await withBusy(`Adding ${count} × ${name}…`, async () => {
+      const problem = await smilesProblem(smiles);
+      if (problem) throw new Error(`Invalid SMILES: ${problem}`);
+      const one = await modelFromSmiles(smiles);
+      if (!sim.used) {
+        if (model.value.atoms.length) fitBoxToScene();
+        else sim.center = [0, 0, 0];
+        sim.used = true;
+      }
+      snapshot();
+      const placed = packCopies(model.value, one, count, { center: sim.center, size: sim.boxSize });
+      topologyChanged();
+      fitRequest.value++;
+      if (placed < count) toast(`Only ${placed} of ${count} fit: enlarge the container`, 'warning', 5000);
+      else toast(`Added ${placed} × ${name}`, 'success');
+    });
+  }
+
   /** Bond on contact: forms at most one bond per call (see reactivity.ts). */
   function checkContacts() {
     if (!ui.bondOnContact || animation) return;
@@ -271,6 +479,7 @@ function createSandbox() {
     if (!contact) return;
     if (dragAtom == null) snapshot();
     applyContact(m, contact, openValence);
+    reactedBonds.push([contact.a, contact.b]);
     const A = atomById(m, contact.a)!, B = atomById(m, contact.b)!;
     topologyChanged();
     settle(90);
@@ -374,6 +583,14 @@ function createSandbox() {
 
   function clearAll() {
     replaceModel(emptyModel());
+    newScene();
+  }
+
+  /** A new scene: the container is placed again around it and the readings restart. */
+  function newScene() {
+    reactedBonds = [];
+    sim.used = false;
+    resetSimReadings();
   }
 
   // ------------------------------------------------------------ dragging
@@ -570,6 +787,7 @@ function createSandbox() {
       toast(`Added: ${label}`, 'success');
     } else {
       replaceModel(m);
+      newScene();
       toast(`Loaded: ${label}`, 'success');
     }
   }
@@ -697,6 +915,13 @@ function createSandbox() {
     dragRotate,
     dragEnd,
     fitRequest,
+    sim,
+    simStats,
+    simHistory,
+    startSim,
+    stopSim,
+    fillBox,
+    fitBoxToScene,
     addHydrogensAction,
     removeHydrogens,
     optimize,

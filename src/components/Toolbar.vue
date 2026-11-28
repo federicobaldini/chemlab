@@ -4,6 +4,7 @@ import { useSandbox, type Tool } from '../store/sandbox';
 import type { BondOrder } from '../chem/model';
 import type { DisplayStyle } from '../render/viewer';
 import { EXAMPLE_GROUPS } from '../chem/examples';
+import SimulationPanel from './SimulationPanel.vue';
 
 const emit = defineEmits<{ fit: [] }>();
 const sb = useSandbox();
@@ -86,6 +87,8 @@ function loadExample(ev: Event) {
         <span class="current-el">{{ sb.ui.element }}</span>
       </div>
     </section>
+
+    <SimulationPanel />
 
     <section>
       <h3>Chemistry</h3>
