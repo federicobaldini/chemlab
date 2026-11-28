@@ -137,7 +137,12 @@ export abstract class Minimizer {
     this.resetDynamics();
   }
 
-  /** Gradient accessor (for tests). */
+  /** Whether the particle at index `i` is held fixed. */
+  isFixed(i: number): boolean {
+    return this.fixed[i] === 1;
+  }
+
+  /** Gradient computed by the last computeEnergy(true). */
   gradient(): Float64Array {
     return this.grad;
   }

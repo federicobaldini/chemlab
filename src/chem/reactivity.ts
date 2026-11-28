@@ -22,8 +22,7 @@ export const PROTON = 2;
 export const DONOR = 4;
 
 /** Contact distance as a multiple of the ideal bond length. */
-const RADICAL_REACH = 1.35;
-const PROTON_REACH = 1.35;
+export const CONTACT_REACH = { radical: 1.35, proton: 1.35 };
 
 const DONOR_ELEMENTS = new Set(['N', 'O', 'S', 'P']);
 
@@ -100,15 +99,22 @@ export interface Contact {
   distance: number;
 }
 
-/** Finds the closest pair of atoms that would bond on contact, if any. */
-export function findContact(m: MoleculeModel, flags: Map<number, number>): Contact | null {
+/**
+ * Finds the closest pair of atoms that would bond on contact, if any. `reach` scales the
+ * contact distance (multiple of the ideal bond length).
+ */
+export function findContact(
+  m: MoleculeModel,
+  flags: Map<number, number>,
+  reach: { radical: number; proton: number } = CONTACT_REACH,
+): Contact | null {
   const byId = new Map(m.atoms.map((a) => [a.id, a]));
   let best: Contact | null = null;
   for (const { a, b, kind } of reactivePairs(m, flags)) {
     const A = byId.get(a)!, B = byId.get(b)!;
     const d = Math.hypot(A.x - B.x, A.y - B.y, A.z - B.z);
-    const reach = (kind === 'radical' ? RADICAL_REACH : PROTON_REACH) * idealBondLength(A.symbol, B.symbol);
-    if (d < reach && (!best || d < best.distance)) best = { a, b, kind, distance: d };
+    const limit = (kind === 'radical' ? reach.radical : reach.proton) * idealBondLength(A.symbol, B.symbol);
+    if (d < limit && (!best || d < best.distance)) best = { a, b, kind, distance: d };
   }
   return best;
 }

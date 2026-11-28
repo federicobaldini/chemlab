@@ -166,3 +166,45 @@ export function placeBeside(target: MoleculeModel, source: MoleculeModel, gap = 
     a.z += dz;
   }
 }
+
+/**
+ * Adds `count` copies of `molecule` at random positions and orientations inside a cube
+ * (center, edge in Å), keeping every new atom at least `minDistance` Å from the atoms
+ * already there. Returns how many copies fit.
+ */
+export function packCopies(
+  target: MoleculeModel,
+  molecule: MoleculeModel,
+  count: number,
+  box: { center: [number, number, number]; size: number },
+  minDistance = 2.6,
+): number {
+  const c0 = centroid(molecule);
+  const local = molecule.atoms.map((a) => [a.x - c0.x, a.y - c0.y, a.z - c0.z]);
+  const radius = Math.max(0, ...local.map((v) => Math.hypot(v[0], v[1], v[2])));
+  const half = box.size / 2 - radius - 0.5;
+  let placed = 0;
+  for (let n = 0; n < count; n++) {
+    for (let attempt = 0; attempt < 200; attempt++) {
+      // random rotation from a random unit quaternion
+      const [u1, u2, u3] = [Math.random(), Math.random(), Math.random()];
+      const qx = Math.sqrt(1 - u1) * Math.sin(2 * Math.PI * u2), qy = Math.sqrt(1 - u1) * Math.cos(2 * Math.PI * u2);
+      const qz = Math.sqrt(u1) * Math.sin(2 * Math.PI * u3), qw = Math.sqrt(u1) * Math.cos(2 * Math.PI * u3);
+      const rot = ([x, y, z]: number[]) => [
+        (1 - 2 * (qy * qy + qz * qz)) * x + 2 * (qx * qy - qz * qw) * y + 2 * (qx * qz + qy * qw) * z,
+        2 * (qx * qy + qz * qw) * x + (1 - 2 * (qx * qx + qz * qz)) * y + 2 * (qy * qz - qx * qw) * z,
+        2 * (qx * qz - qy * qw) * x + 2 * (qy * qz + qx * qw) * y + (1 - 2 * (qx * qx + qy * qy)) * z,
+      ];
+      const shift = box.center.map((c) => c + (Math.random() * 2 - 1) * Math.max(0, half));
+      const pos = local.map((v) => rot(v).map((x, k) => x + shift[k]));
+      const clash = pos.some(([x, y, z]) => target.atoms.some((a) => (a.x - x) ** 2 + (a.y - y) ** 2 + (a.z - z) ** 2 < minDistance ** 2));
+      if (clash) continue;
+      const copy = cloneModel(molecule);
+      copy.atoms.forEach((a, i) => ([a.x, a.y, a.z] = pos[i]));
+      appendModel(target, copy);
+      placed++;
+      break;
+    }
+  }
+  return placed;
+}

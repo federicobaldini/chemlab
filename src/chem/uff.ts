@@ -113,6 +113,13 @@ export interface UffOptions {
   reactivePairs?: ReactivePair[];
   /** Bare protons: no electron cloud, so no van der Waals interactions at all. */
   protons?: number[];
+  /**
+   * Bonds formed by a reaction during the dynamics, as atom-id pairs: they keep the Morse
+   * potential that brought the atoms together (same depth, rest length from UFF) instead
+   * of the harmonic UFF stretch, so the switch to the new topology conserves energy and
+   * the heat released is the bond energy.
+   */
+  morseBonds?: [number, number][];
 }
 
 interface Neighbor {
@@ -273,11 +280,20 @@ export class UFF extends Minimizer {
       if (i != null) this.noVdw[i] = 1;
     }
 
-    // Bond stretch
+    // Bond stretch (harmonic, or Morse for bonds formed by a reaction)
+    const morseBond = new Set<number>();
+    for (const [a, b] of opts.morseBonds ?? []) {
+      const i = this.index.get(a), j = this.index.get(b);
+      if (i != null && j != null) morseBond.add(i < j ? i * n + j : j * n + i);
+    }
     for (let i = 0; i < n; i++) {
       for (const { j, order } of adj[i]) {
         if (j < i) continue;
         const r0 = bondRestLength(order, P[i], P[j]);
+        if (morseBond.has(i * n + j)) {
+          this.morse.push(i, j, r0);
+          continue;
+        }
         this.bonds.push(i, j);
         this.bondR0.push(r0);
         this.bondK.push((2 * G * P[i].Z1 * P[j].Z1) / (r0 * r0 * r0));
@@ -350,8 +366,9 @@ export class UFF extends Minimizer {
 
     // Torsions about bonds between non-terminal atoms not involved in triple bonds
     const inTriple = (i: number) => adj[i].some((x) => x.order === 3);
-    for (let t = 0; t < this.bondR0.length; t++) {
-      const j = this.bonds[2 * t], k = this.bonds[2 * t + 1];
+    const allBonds: [number, number][] = [];
+    for (let i = 0; i < n; i++) for (const { j } of adj[i]) if (j > i) allBonds.push([i, j]);
+    for (const [j, k] of allBonds) {
       if (adj[j].length < 2 || adj[k].length < 2 || inTriple(j) || inTriple(k)) continue;
       const hj = hyb[j], hk = hyb[k];
       if (!(hj === 'sp2' || hj === 'sp3') || !(hk === 'sp2' || hk === 'sp3')) continue;
